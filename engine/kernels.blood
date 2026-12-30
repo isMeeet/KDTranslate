@@ -1,0 +1,572 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KD Jayakody
+
+namespace ensi.kernels
+
+// Quantised matrix kernels and the small vector maths the model needs.
+//
+// A matrix is stored as 16-row panels, so one SIMD load feeds 16 outputs.
+// Every input row is quantised per group of 64 values, which keeps all inner
+// loops in 16-bit integers; only the end of a group touches floating point.
+
+/// Weights sharing one scale (and inputs sharing one step).
+pub const GROUP: u64 = 64
+/// Outputs computed by one panel.
+pub const LANES: u64 = 16
+
+/// How a matrix stores its weights.
+@derive(Eq, Copy)
+pub enum Kind {
+    /// Not loaded.
+    Empty
+    /// `f32` weights in `s`.
+    Dense
+    /// 4-bit weights, biased by 7. One byte holds two consecutive columns.
+    Nibble
+    /// 2-bit codes. One byte holds four consecutive columns.
+    Ternary
+}
+
+/// A weight matrix (or, as `Dense` with one row, a plain vector).
+pub struct Mat {
+    kind: Kind
+    rows: u64
+    cols: u64
+    /// Packed integer weights, panel by panel.
+    w: Vec<u8>
+    /// Group scales (`Nibble`, `Ternary`) or the weights themselves (`Dense`).
+    s: Vec<f32>
+    /// The two code tables of a `Ternary` matrix: codes `k` and `k + 1`.
+    lut: Vec<u8>
+}
+
+/// The matrix that stands for "not loaded yet".
+pub fn Mat.empty() -> Mat {
+    Mat { kind: .Empty, rows: 0, cols: 0, w: [], s: [], lut: [] }
+}
+
+/// Input rows quantised for the integer kernels.
+pub struct Quant {
+    /// Values in -127..=127, widened once here instead of in every kernel.
+    x: Vec<i16>
+    /// `7 * sum(x)` for each 32 values: the correction for biased nibbles.
+    bias: Vec<i16>
+    /// Step of each group of 64.
+    step: Vec<f32>
+}
+
+pub fn Quant.new() -> Quant {
+    Quant { x: [], bias: [], step: [] }
+}
+
+/// Grow `v` to at least `n` values, so hot loops reuse one buffer.
+pub fn grow_f32(mut v: Vec<f32>, n: u64) {
+    if v.len() < n {
+        v = std.Vec.filled(n, 0.0f32)
+    }
+}
+
+priv fn grow_i16(mut v: Vec<i16>, n: u64) {
+    if v.len() < n {
+        v = std.Vec.filled(n, 0i16)
+    }
+}
+
+@inline(always)
+priv fn loadf(xs: [f32], at: u64) -> simd<f32, 4> {
+    std.simd.f32x4.load_slice(xs, at)
+}
+
+@inline(always)
+priv fn splatf(x: f32) -> simd<f32, 4> {
+    std.simd.f32x4.splat(x)
+}
+
+/// Quantise `n` rows of `cols` values from `x`.
+pub fn quantise(mut q: Quant, x: [f32], n: u64, cols: u64) {
+    grow_i16(mut q.x, n * cols)
+    grow_i16(mut q.bias, n * cols / 32)
+    grow_f32(mut q.step, n * cols / GROUP)
+    let at = 0u64
+    while at < n * cols {
+        quantise_group(x[at..at + GROUP], mut q.x[at..at + GROUP], mut q.bias[at / 32..at / 32 + 2], mut q.step[at / GROUP])
+        at += GROUP
+    }
+}
+
+@overflow(wrap)
+priv fn quantise_group(x: [f32], mut out: [i16], mut bias: [i16], mut step: f32) {
+    let top = splatf(0.0)
+    for i in 0..16u64 {
+        top = std.simd.f32x4.max(top, std.simd.f32x4.abs(loadf(x, i * 4)))
+    }
+    let amax = std.simd.f32x4.reduce_max(top)
+    step = amax / 127.0
+    let inv = splatf(if amax > 0.0 { 127.0 / amax } else { 0.0 })
+    // Adding 128.5 makes truncation round to nearest for negative values too.
+    let half = splatf(128.5)
+    for i in 0..16u64 {
+        let v = std.simd.f32x4.to_i32(loadf(x, i * 4) * inv + half).to_array()
+        for j in 0..4u64 {
+            out[i * 4 + j] = (v[j] - 128).to_i16()
+        }
+    }
+    for h in 0..2u64 {
+        let sum = std.simd.i16x8.splat(0)
+        for i in 0..4u64 {
+            sum = std.simd.i16x8.wrapping_add(sum, std.simd.i16x8.load_slice(out, h * 32 + i * 8))
+        }
+        bias[h] = std.simd.i16x8.reduce_add(sum) * 7
+    }
+}
+
+/// `y[r] = m * x[r]` for `n` rows held back to back in `x` and `y`.
+/// `q` is scratch space for the quantised rows.
+pub fn matmul(m: Mat, mut q: Quant, x: [f32], n: u64, mut y: [f32]) {
+    if m.kind != .Dense {
+        quantise(mut q, x, n, m.cols)
+    }
+    apply(m, q, x, n, mut y)
+}
+
+/// `matmul` for inputs already in `q`: several matrices can share one input.
+pub fn apply(m: Mat, q: Quant, x: [f32], n: u64, mut y: [f32]) {
+    let panel = LANES * m.cols
+    let scales = m.cols / GROUP * LANES
+    // Panels outside, rows inside: a panel stays in the L1 cache for all rows.
+    for p in 0..m.rows / LANES {
+        match m.kind {
+            .Dense => {
+                for r in 0..n {
+                    let out = r * m.rows + p * LANES
+                    dense_panel(m.s[p * panel..(p + 1) * panel], x[r * m.cols..(r + 1) * m.cols], mut y[out..out + LANES])
+                }
+            }
+            .Nibble => nibble_panel(m, m.w[p * panel / 2..(p + 1) * panel / 2], m.s[p * scales..(p + 1) * scales], q, n, mut y[p * LANES..n * m.rows])
+            .Ternary => ternary_panel(m, m.w[p * panel / 4..(p + 1) * panel / 4], m.s[p * scales..(p + 1) * scales], q, n, mut y[p * LANES..n * m.rows])
+            .Empty => ()
+        }
+    }
+}
+
+/// Four accumulators of four floats: the 16 outputs of a panel.
+@derive(Copy)
+priv struct Acc {
+    a: simd<f32, 4>
+    b: simd<f32, 4>
+    c: simd<f32, 4>
+    d: simd<f32, 4>
+}
+
+@inline(always)
+priv fn Acc.zero() -> Acc {
+    let z = splatf(0.0)
+    Acc { a: z, b: z, c: z, d: z }
+}
+
+@inline(always)
+priv fn Acc.store(t: Acc, mut y: [f32]) {
+    std.simd.f32x4.store_slice(t.a, mut y, 0)
+    std.simd.f32x4.store_slice(t.b, mut y, 4)
+    std.simd.f32x4.store_slice(t.c, mut y, 8)
+    std.simd.f32x4.store_slice(t.d, mut y, 12)
+}
+
+/// Add the sums of one group times its scales.
+@inline(always)
+priv fn Acc.add(t: Acc, sum: Sum, s: [f32], step: f32) -> Acc {
+    let k = splatf(step)
+    Acc {
+        a: t.a + std.simd.i32x4.to_f32(sum.a) * (loadf(s, 0) * k)
+        b: t.b + std.simd.i32x4.to_f32(sum.b) * (loadf(s, 4) * k)
+        c: t.c + std.simd.i32x4.to_f32(sum.c) * (loadf(s, 8) * k)
+        d: t.d + std.simd.i32x4.to_f32(sum.d) * (loadf(s, 12) * k)
+    }
+}
+
+/// Sixteen 16-bit integers: one weight, or one running sum, per lane.
+@derive(Copy)
+priv struct Pair {
+    lo: simd<i16, 8>
+    hi: simd<i16, 8>
+}
+
+@inline(always)
+priv fn Pair.zero() -> Pair {
+    let z = std.simd.i16x8.splat(0)
+    Pair { lo: z, hi: z }
+}
+
+@inline(always)
+priv fn widen(w: simd<u8, 16>) -> Pair {
+    let v = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w.to_array(), 0)).to_array()
+    Pair { lo: std.simd.i16x8.load_slice(v, 0), hi: std.simd.i16x8.load_slice(v, 8) }
+}
+
+/// `acc + w * x`.
+@inline(always)
+@overflow(wrap)
+priv fn Pair.mla(acc: Pair, w: Pair, x: i16) -> Pair {
+    let v = std.simd.i16x8.splat(x)
+    Pair { lo: std.simd.i16x8.wrapping_add(acc.lo, w.lo * v), hi: std.simd.i16x8.wrapping_add(acc.hi, w.hi * v) }
+}
+
+/// Sixteen 32-bit sums, in the order of the outputs.
+@derive(Copy)
+priv struct Sum {
+    a: simd<i32, 4>
+    b: simd<i32, 4>
+    c: simd<i32, 4>
+    d: simd<i32, 4>
+}
+
+@inline(always)
+priv fn Sum.zero() -> Sum {
+    let z = std.simd.i32x4.splat(0)
+    Sum { a: z, b: z, c: z, d: z }
+}
+
+/// Add 16-bit sums. A multiply-add with 1 and 0 widens every other lane, and
+/// `lane_of` stores the weights so that this puts the outputs in order.
+@inline(always)
+@overflow(wrap)
+priv fn Sum.add(t: Sum, p: Pair) -> Sum {
+    let even = std.simd.i16x8.from_array([1i16, 0, 1, 0, 1, 0, 1, 0])
+    let odd = std.simd.i16x8.from_array([0i16, 1, 0, 1, 0, 1, 0, 1])
+    Sum {
+        a: t.a + std.simd.i16x8.madd(p.lo, even)
+        b: t.b + std.simd.i16x8.madd(p.lo, odd)
+        c: t.c + std.simd.i16x8.madd(p.hi, even)
+        d: t.d + std.simd.i16x8.madd(p.hi, odd)
+    }
+}
+
+/// The byte lane that holds the weights of output `row` of a panel.
+@inline(always)
+pub fn lane_of(row: u64) -> u64 {
+    (row & 8) | ((row & 3) << 1) | ((row >> 2) & 1)
+}
+
+/// The weights of four columns.
+priv struct Block {
+    a: Pair
+    b: Pair
+    c: Pair
+    d: Pair
+}
+
+/// Unpacks weights. A nibble is a weight plus 7 or a pair of 2-bit codes.
+@derive(Copy)
+priv struct Unpack {
+    nibble: bool
+    first: simd<u8, 16>
+    second: simd<u8, 16>
+}
+
+/// Bytes of a panel that hold four columns.
+@inline(always)
+priv fn Unpack.bytes(u: Unpack) -> u64 {
+    if u.nibble { 32 } else { 16 }
+}
+
+@inline(always)
+priv fn Unpack.block(u: Unpack, w: [u8], at: u64) -> Block {
+    let mask = std.simd.u8x16.splat(15)
+    let four = std.simd.u8x16.splat(4)
+    let v = std.simd.u8x16.load(w, at)
+    if u.nibble {
+        let z = std.simd.u8x16.load(w, at + 16)
+        Block { a: widen(v & mask), b: widen(v >> four), c: widen(z & mask), d: widen(z >> four) }
+    } else {
+        let lo = v & mask
+        let hi = v >> four
+        Block {
+            a: widen(std.simd.u8x16.swizzle(u.first, lo))
+            b: widen(std.simd.u8x16.swizzle(u.second, lo))
+            c: widen(std.simd.u8x16.swizzle(u.first, hi))
+            d: widen(std.simd.u8x16.swizzle(u.second, hi))
+        }
+    }
+}
+
+/// `acc + w * x` over the four columns at `x[at]`.
+@inline(always)
+priv fn Pair.block(acc: Pair, w: Block, x: [i16], at: u64) -> Pair {
+    acc.mla(w.a, x[at]).mla(w.b, x[at + 1]).mla(w.c, x[at + 2]).mla(w.d, x[at + 3])
+}
+
+/// Take the bias of a run of nibbles out again.
+@inline(always)
+@overflow(wrap)
+priv fn Pair.unbias(p: Pair, bias: i16) -> Pair {
+    let v = std.simd.i16x8.splat(bias)
+    Pair { lo: std.simd.i16x8.wrapping_sub(p.lo, v), hi: std.simd.i16x8.wrapping_sub(p.hi, v) }
+}
+
+/// Quantised input rows, starting at row `r`.
+@inline(always)
+priv fn Quant.row(q: Quant, r: u64, cols: u64) -> [i16] {
+    q.x[r * cols..(r + 1) * cols]
+}
+
+/// Columns per run: how many products one 16-bit sum can take.
+@inline(always)
+priv fn Unpack.run(u: Unpack) -> u64 {
+    // Unbiased nibbles reach 8 and inputs 127, so 32 products fit; 2-bit
+    // weights are scaled to at most 16, so only 16 do.
+    if u.nibble { 32 } else { 16 }
+}
+
+@inline(always)
+priv fn one(u: Unpack, cols: u64, w: [u8], s: [f32], q: Quant, r: u64, mut y: [f32]) {
+    let x = q.row(r, cols)
+    let run = u.run()
+    let bytes = run / 4 * u.bytes()
+    let acc = Acc.zero()
+    let at = 0u64
+    for g in 0..cols / GROUP {
+        let sum = Sum.zero()
+        for _ in 0..GROUP / run {
+            let wr = w[at * bytes..at * bytes + bytes]
+            let xr = x[at * run..at * run + run]
+            let p = Pair.zero()
+            for j in 0..run / 4 {
+                p = p.block(u.block(wr, j * u.bytes()), xr, j * 4)
+            }
+            sum = sum.add(if u.nibble { p.unbias(q.bias[r * cols / run + at]) } else { p })
+            at += 1
+        }
+        acc = acc.add(sum, s[g * LANES..g * LANES + LANES], q.step[r * cols / GROUP + g])
+    }
+    acc.store(mut y)
+}
+
+/// Four input rows times one panel: the weights are unpacked only once.
+@inline(always)
+priv fn four(u: Unpack, cols: u64, w: [u8], s: [f32], q: Quant, r: u64, rows: u64, mut y: [f32]) {
+    let x0 = q.row(r, cols)
+    let x1 = q.row(r + 1, cols)
+    let x2 = q.row(r + 2, cols)
+    let x3 = q.row(r + 3, cols)
+    let run = u.run()
+    let bytes = run / 4 * u.bytes()
+    let runs = cols / run
+    let groups = cols / GROUP
+    let acc0 = Acc.zero()
+    let acc1 = acc0
+    let acc2 = acc0
+    let acc3 = acc0
+    let at = 0u64
+    for g in 0..groups {
+        let sum0 = Sum.zero()
+        let sum1 = sum0
+        let sum2 = sum0
+        let sum3 = sum0
+        for _ in 0..GROUP / run {
+            let wr = w[at * bytes..at * bytes + bytes]
+            let r0 = x0[at * run..at * run + run]
+            let r1 = x1[at * run..at * run + run]
+            let r2 = x2[at * run..at * run + run]
+            let r3 = x3[at * run..at * run + run]
+            let p0 = Pair.zero()
+            let p1 = p0
+            let p2 = p0
+            let p3 = p0
+            for j in 0..run / 4 {
+                let b = u.block(wr, j * u.bytes())
+                p0 = p0.block(b, r0, j * 4)
+                p1 = p1.block(b, r1, j * 4)
+                p2 = p2.block(b, r2, j * 4)
+                p3 = p3.block(b, r3, j * 4)
+            }
+            if u.nibble {
+                p0 = p0.unbias(q.bias[r * runs + at])
+                p1 = p1.unbias(q.bias[(r + 1) * runs + at])
+                p2 = p2.unbias(q.bias[(r + 2) * runs + at])
+                p3 = p3.unbias(q.bias[(r + 3) * runs + at])
+            }
+            sum0 = sum0.add(p0)
+            sum1 = sum1.add(p1)
+            sum2 = sum2.add(p2)
+            sum3 = sum3.add(p3)
+            at += 1
+        }
+        let sg = s[g * LANES..g * LANES + LANES]
+        acc0 = acc0.add(sum0, sg, q.step[r * groups + g])
+        acc1 = acc1.add(sum1, sg, q.step[(r + 1) * groups + g])
+        acc2 = acc2.add(sum2, sg, q.step[(r + 2) * groups + g])
+        acc3 = acc3.add(sum3, sg, q.step[(r + 3) * groups + g])
+    }
+    acc0.store(mut y[r * rows..r * rows + LANES])
+    acc1.store(mut y[(r + 1) * rows..(r + 1) * rows + LANES])
+    acc2.store(mut y[(r + 2) * rows..(r + 2) * rows + LANES])
+    acc3.store(mut y[(r + 3) * rows..(r + 3) * rows + LANES])
+}
+
+/// Every row of `q` times one panel, for one way of unpacking.
+@inline(always)
+priv fn panel_rows(u: Unpack, m: Mat, w: [u8], s: [f32], q: Quant, n: u64, mut y: [f32]) {
+    let r = 0u64
+    while r + 4 <= n {
+        four(u, m.cols, w, s, q, r, m.rows, mut y)
+        r += 4
+    }
+    while r < n {
+        one(u, m.cols, w, s, q, r, mut y[r * m.rows..r * m.rows + LANES])
+        r += 1
+    }
+}
+
+priv fn nibble_panel(m: Mat, w: [u8], s: [f32], q: Quant, n: u64, mut y: [f32]) {
+    let z = std.simd.u8x16.splat(0)
+    panel_rows(Unpack { nibble: true, first: z, second: z }, m, w, s, q, n, mut y)
+}
+
+priv fn ternary_panel(m: Mat, w: [u8], s: [f32], q: Quant, n: u64, mut y: [f32]) {
+    let first = std.simd.u8x16.load(m.lut.view_of(), 0)
+    let second = std.simd.u8x16.load(m.lut.view_of(), 16)
+    panel_rows(Unpack { nibble: false, first, second }, m, w, s, q, n, mut y)
+}
+
+priv fn dense_panel(w: [f32], x: [f32], mut y: [f32]) {
+    let acc = Acc.zero()
+    for k in 0..x.len {
+        let v = splatf(x[k])
+        acc = Acc {
+            a: acc.a + loadf(w, k * 16) * v
+            b: acc.b + loadf(w, k * 16 + 4) * v
+            c: acc.c + loadf(w, k * 16 + 8) * v
+            d: acc.d + loadf(w, k * 16 + 12) * v
+        }
+    }
+    acc.store(mut y)
+}
+
+/// Sum of `a[i] * b[i]`. Lengths are equal multiples of 16.
+pub fn dot(a: [f32], b: [f32]) -> f32 {
+    let acc = Acc.zero()
+    let i = 0u64
+    while i + 16 <= a.len {
+        acc = Acc {
+            a: acc.a + loadf(a, i) * loadf(b, i)
+            b: acc.b + loadf(a, i + 4) * loadf(b, i + 4)
+            c: acc.c + loadf(a, i + 8) * loadf(b, i + 8)
+            d: acc.d + loadf(a, i + 12) * loadf(b, i + 12)
+        }
+        i += 16
+    }
+    std.simd.f32x4.reduce_add((acc.a + acc.b) + (acc.c + acc.d))
+}
+
+/// `y += k * x`. Lengths are equal multiples of 4.
+pub fn axpy(mut y: [f32], k: f32, x: [f32]) {
+    let v = splatf(k)
+    let i = 0u64
+    while i + 4 <= x.len {
+        std.simd.f32x4.store_slice(loadf(y, i) + loadf(x, i) * v, mut y, i)
+        i += 4
+    }
+}
+
+/// `out = x / rms(x) * w`.
+pub fn rms_norm(x: [f32], w: [f32], mut out: [f32]) {
+    let inv = splatf(1.0 / std.f32.sqrt(dot(x, x) / x.len.to_f32() + 0.000001))
+    let i = 0u64
+    while i + 4 <= x.len {
+        std.simd.f32x4.store_slice(loadf(x, i) * inv * loadf(w, i), mut out, i)
+        i += 4
+    }
+}
+
+/// `rms_norm` in place.
+pub fn rms_norm_in(mut x: [f32], w: [f32]) {
+    let inv = splatf(1.0 / std.f32.sqrt(dot(x, x) / x.len.to_f32() + 0.000001))
+    let i = 0u64
+    while i + 4 <= x.len {
+        std.simd.f32x4.store_slice(loadf(x, i) * inv * loadf(w, i), mut x, i)
+        i += 4
+    }
+}
+
+/// `e^x` on four lanes: a polynomial for the fraction, exponent bits for the rest.
+@inline(always)
+priv fn exp4(x: simd<f32, 4>) -> simd<f32, 4> {
+    let t = std.simd.f32x4.clamp(x * splatf(1.4426950), -126.0, 126.0) + splatf(127.0)
+    let i = std.simd.f32x4.to_i32(t)
+    let f = t - std.simd.i32x4.to_f32(i)
+    let p = splatf(0.001333355)
+    p = p * f + splatf(0.009618129)
+    p = p * f + splatf(0.05550411)
+    p = p * f + splatf(0.2402265)
+    p = p * f + splatf(0.6931472)
+    p = p * f + splatf(1.0)
+    // Shift the integer part into the exponent and reuse the bits as floats.
+    let bits: [u8; 16] = [0u8; 16]
+    std.simd.i32x4.store(i * std.simd.i32x4.splat(8388608), mut bits, 0)
+    std.simd.f32x4.load(bits, 0) * p
+}
+
+/// `gate = silu(gate) * up`: the gated activation of the feed-forward block.
+pub fn swiglu(mut gate: [f32], up: [f32]) {
+    let one = splatf(1.0)
+    let i = 0u64
+    while i + 4 <= gate.len {
+        let g = loadf(gate, i)
+        let v = g / (one + exp4(-g)) * loadf(up, i)
+        std.simd.f32x4.store_slice(v, mut gate, i)
+        i += 4
+    }
+}
+
+/// `x = silu(x)`.
+pub fn silu(mut x: [f32]) {
+    let one = splatf(1.0)
+    let i = 0u64
+    while i + 4 <= x.len {
+        let g = loadf(x, i)
+        std.simd.f32x4.store_slice(g / (one + exp4(-g)), mut x, i)
+        i += 4
+    }
+}
+
+/// Largest value of `x`, whose length is a multiple of 4.
+pub fn max_of(x: [f32]) -> f32 {
+    let top = splatf(-1000000000.0)
+    let i = 0u64
+    while i + 4 <= x.len {
+        top = std.simd.f32x4.max(top, loadf(x, i))
+        i += 4
+    }
+    std.simd.f32x4.reduce_max(top)
+}
+
+/// `ln(sum(e^x))` of `x`, whose length is a multiple of 4.
+pub fn log_sum_exp(x: [f32]) -> f32 {
+    let top = max_of(x)
+    let sum = splatf(0.0)
+    let i = 0u64
+    while i + 4 <= x.len {
+        sum = sum + exp4(loadf(x, i) - splatf(top))
+        i += 4
+    }
+    top + std.f32.ln(std.simd.f32x4.reduce_add(sum))
+}
+
+/// Turn `x` into probabilities. The length is a multiple of 4.
+pub fn softmax(mut x: [f32]) {
+    let top = splatf(max_of(x))
+    let sum = splatf(0.0)
+    let i = 0u64
+    while i + 4 <= x.len {
+        let e = exp4(loadf(x, i) - top)
+        std.simd.f32x4.store_slice(e, mut x, i)
+        sum = sum + e
+        i += 4
+    }
+    let inv = splatf(1.0 / std.simd.f32x4.reduce_add(sum))
+    i = 0
+    while i + 4 <= x.len {
+        std.simd.f32x4.store_slice(loadf(x, i) * inv, mut x, i)
+        i += 4
+    }
+}

@@ -1,0 +1,98 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KD Jayakody
+
+namespace ensi.text.tests
+
+priv fn pieces(text: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(text)
+    let out: Vec<str> = []
+    for p in ensi.text.split(bytes.view_of()) {
+        out.push(std.text.from_utf8_lossy(bytes[p.from..p.to]))
+    }
+    out
+}
+
+/// A vocabulary that can spell the characters of `letters`.
+priv fn vocab(letters: str) -> ensi.vocab.Vocab {
+    let v = ensi.vocab.Vocab.new()
+    for i in 0..ensi.vocab.RESERVED {
+        v.add(std.bytes.of_str("<r$i>").view_of(), 0.0)
+    }
+    v.add(std.bytes.of_str(letters).view_of(), -1.0)
+    v.finish()
+    v
+}
+
+/// The text the model sees, and what comes back when it copies that text.
+priv fn both(text: str) -> (str, str) {
+    let m = ensi.text.mask(std.bytes.of_str(text).view_of(), vocab("අම්මා«é"), vocab("«"))
+    let back: Vec<u8> = []
+    ensi.text.unmask(m.text.view_of(), m.kept, mut back)
+    (std.text.from_utf8_lossy(m.text.view_of()), std.text.from_utf8_lossy(back.view_of()))
+}
+
+test "lines and long enough sentences are translated on their own" {
+    assert pieces("First line.\n\n  Second line. \r\n") == ["First line.", "Second line."]
+    assert pieces("This one is long enough. So is the second one! (Is it?) Yes.") == ["This one is long enough.", "So is the second one! (Is it?)", "Yes."]
+    assert pieces("Hi. How are you?") == ["Hi. How are you?"]
+    assert pieces("").is_empty()
+    assert pieces(" \n ").is_empty()
+}
+
+test "abbreviations do not end a sentence" {
+    assert pieces("The meeting was led by Prof. Silva at 9 a.m. today") == ["The meeting was led by Prof. Silva at 9 a.m. today"]
+}
+
+test "an endless sentence is cut at a space" {
+    let long = std.text.repeat("word ", 200)
+    let parts = pieces(long)
+    assert parts.len() > 2
+    for p in parts {
+        assert p.len() <= 320
+        assert p.starts_with("word") && p.ends_with("word")
+    }
+    // Without spaces it is still cut, and never inside a character.
+    let solid = std.text.repeat("අ", 700)
+    let total = 0u64
+    for p in pieces(solid) {
+        assert p.len() % 3 == 0
+        total += p.len()
+    }
+    assert total == solid.len()
+}
+
+test "emoji and unknown letters come back untouched" {
+    let (seen, back) = both("Hi 🎉 🎉 there 漢字")
+    assert seen == "Hi <e0> there <e1>"
+    assert back == "Hi 🎉 🎉 there 漢字"
+    let (family, _) = both("a 👨‍👩‍👧 b 1️⃣ c 🇱🇰 d")
+    assert family == "a <e0> b <e1> c <e2> d"
+    let (same, _) = both("🎉 a 🎉")
+    assert same == "<e0> a <e0>"
+}
+
+test "letters and punctuation the model knows stay" {
+    let (seen, _) = both("අම්මා « é")
+    assert seen == "අම්මා « é"
+}
+
+test "apostrophes are straightened, invisible characters dropped" {
+    let (seen, _) = both("don’t dogs’ \u{200B}a\u{A0}b")
+    assert seen == "don't dogs' a b"
+}
+
+test "more symbols than marks are left as they are" {
+    let bytes: Vec<u8> = []
+    for i in 0..40u8 {
+        bytes.push_bytes([0xE4u8, 0xB8, 0x80 + i, 'a'])
+    }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    let (_, back) = both(text)
+    assert back == text
+}
+
+test "marks the model invents are kept as text" {
+    let out: Vec<u8> = []
+    ensi.text.unmask(b"a <e7> <e <nl>b", [], mut out)
+    assert out == std.bytes.of_str("a <e7> <e \nb")
+}

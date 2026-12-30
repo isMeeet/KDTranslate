@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KD Jayakody
+
+namespace ensi.search
+
+// Greedy and beam search, one token per call so that the page stays live.
+
+const VOCAB: u64 = ensi.store.VOCAB
+/// Exponent of the length normalisation the model was tuned with.
+const LENGTH_PENALTY: f32 = 0.6
+pub const MAX_WIDTH: u64 = 4
+
+/// One partial translation.
+priv struct Beam {
+    /// Its slot in the cache.
+    slot: u64
+    tokens: Vec<u32>
+    last: u32
+    /// Total log-probability. Greedy search leaves it at zero.
+    score: f32
+    done: bool
+}
+
+/// A beam and the token that would extend it.
+@derive(Copy)
+priv struct Choice {
+    beam: u64
+    token: u32
+    score: f32
+}
+
+/// Everything one sentence needs between two steps.
+pub struct Search {
+    target: ensi.store.Owner
+    width: u64
+    budget: u64
+    memory: ensi.model.Memory
+    cache: ensi.model.Cache
+    beams: Vec<Beam>
+    logits: Vec<f32>
+}
+
+/// The most tokens a translation of `n` source tokens may take.
+priv fn budget_for(n: u64) -> u64 {
+    std.num.min(ensi.store.MAX_LEN, std.num.max(64u64, n * 11 / 5 + 32))
+}
+
+/// Encode `ids` and get ready to write. Width 1 is greedy search.
+pub fn Search.start(store: ensi.store.Store, mut w: ensi.model.Work, source: ensi.store.Owner, target: ensi.store.Owner, ids: [u32], width: u64) -> Search {
+    let budget = budget_for(ids.len)
+    let cache = ensi.model.Cache.new()
+    cache.reset(width, budget)
+    Search {
+        target: target
+        width: width
+        budget: budget
+        memory: ensi.model.encode(store, mut w, source, target, ids)
+        cache: cache
+        beams: [Beam { slot: 0, tokens: [], last: ensi.vocab.BOS, score: 0.0, done: false }]
+        logits: []
+    }
+}
+
+/// Write one more token. Returns whether there is more to write.
+pub fn Search.step(mut s: Search, store: ensi.store.Store, mut w: ensi.model.Work) -> bool {
+    let ids: Vec<u32> = []
+    let slots: Vec<u64> = []
+    for b in s.beams {
+        if !b.done {
+            ids.push(b.last)
+            slots.push(b.slot)
+        }
+    }
+    if ids.is_empty() || s.cache.steps >= s.budget {
+        return false
+    }
+    ensi.model.step(store, mut w, s.memory, mut s.cache, s.target, ids.view_of(), slots.view_of(), mut s.logits)
+    let choices = s.rank()
+    s.follow(choices)
+    s.cache.steps < s.budget && s.beams.any({ b => !b.done })
+}
+
+/// The best `width` continuations over all beams.
+priv fn Search.rank(s: Search) -> Vec<Choice> {
+    let all: Vec<Choice> = []
+    let row = 0u64
+    for i in 0..s.beams.len() {
+        let score = s.beams[i].score
+        if s.beams[i].done {
+            all.push(Choice { beam: i, token: ensi.vocab.PAD, score })
+            continue
+        }
+        let logits = s.logits[row * VOCAB..(row + 1) * VOCAB]
+        row += 1
+        // Greedy search compares tokens of one beam, so raw scores will do.
+        let base = if s.width == 1 { 0.0f32 } else { score - ensi.kernels.log_sum_exp(logits) }
+        let from = all.len()
+        best_tokens(logits, s.width, i, mut all)
+        for j in from..all.len() {
+            all[j].score = if s.width == 1 { 0.0 } else { all[j].score + base }
+        }
+    }
+    all.sort_by { (a: Choice, b: Choice) -> Ordering =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal }
+    }
+    all.truncate(s.width)
+    all
+}
+
+/// Append the `k` highest entries of `logits`, best first, skipping PAD.
+priv fn best_tokens(logits: [f32], k: u64, beam: u64, mut out: Vec<Choice>) {
+    let from = out.len()
+    let least = -1000000000.0f32
+    let at = 0u64
+    while at < logits.len {
+        // Most blocks hold nothing above the current `k`-th best.
+        if ensi.kernels.max_of(logits[at..at + 16]) > least {
+            for i in at..at + 16 {
+                if logits[i] <= least || i == ensi.vocab.PAD.to_u64() {
+                    continue
+                }
+                if out.len() - from == k {
+                    out.truncate(out.len() - 1)
+                }
+                out.push(Choice { beam, token: i.to_u32(), score: logits[i] })
+                let j = out.len() - 1
+                while j > from && out[j - 1].score < out[j].score {
+                    out.swap(j - 1, j)
+                    j -= 1
+                }
+                if out.len() - from == k {
+                    least = out[out.len() - 1].score
+                }
+            }
+        }
+        at += 16
+    }
+}
+
+/// Replace the beams by the chosen continuations.
+priv fn Search.follow(mut s: Search, choices: Vec<Choice>) {
+    let uses: Vec<u64> = std.Vec.filled(s.beams.len(), 0u64)
+    let free = [true for _ in 0..s.width]
+    for c in choices {
+        uses[c.beam] = uses[c.beam] + 1
+        free[s.beams[c.beam].slot] = false
+    }
+    let next: Vec<Beam> = std.Vec.with_capacity(choices.len())
+    for c in choices {
+        uses[c.beam] = uses[c.beam] - 1
+        let parent = s.beams[c.beam].clone()
+        let slot = parent.slot
+        // The last child inherits the slot; earlier ones get a copy.
+        if uses[c.beam] > 0 {
+            slot = 0
+            while !free[slot] {
+                slot += 1
+            }
+            free[slot] = false
+            s.cache.fork(slot, parent.slot)
+        }
+        let child = Beam { slot: slot, score: c.score, ..parent }
+        if !child.done {
+            child.last = c.token
+            child.done = c.token == ensi.vocab.EOS
+            if !child.done {
+                child.tokens.push(c.token)
+            }
+        }
+        next.push(child)
+    }
+    s.beams = next
+}
+
+/// Tokens of the most likely translation so far, normalised by length.
+pub fn Search.best(s: Search) -> [u32] {
+    let at = 0u64
+    let top = -1.0e30f32
+    for i in 0..s.beams.len() {
+        let len = s.beams[i].tokens.len().to_f32()
+        let score = s.beams[i].score / std.f32.pow((5.0 + len) / 6.0, LENGTH_PENALTY)
+        if score > top {
+            top = score
+            at = i
+        }
+    }
+    s.beams[at].tokens.view_of()
+}

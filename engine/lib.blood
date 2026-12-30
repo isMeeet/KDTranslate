@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KD Jayakody
+
+namespace ensi
+
+// The interface JavaScript sees. An engine is an opaque handle; text goes in
+// and out as UTF-8 bytes. `begin` plans the work and each `step` does a small
+// part of it, so the caller can stop as soon as the text changes.
+
+/// A finished translation, with the search width that produced it.
+priv struct Done {
+    width: u64
+    text: Vec<u8>
+}
+
+/// What the engine is translating right now.
+priv struct Job {
+    source: ensi.store.Owner
+    width: u64
+    text: Vec<u8>
+    pieces: Vec<ensi.text.Piece>
+    /// The piece in progress.
+    at: u64
+    search: Option<ensi.search.Search>
+    kept: Vec<Vec<u8>>
+}
+
+pub struct Engine {
+    store: ensi.store.Store
+    reader: ensi.store.Reader
+    work: ensi.model.Work
+    job: Job
+    /// Finished pieces by direction and source text, so that an edit only
+    /// costs the sentence it touches.
+    cache: Map<Vec<u8>, Done>
+}
+
+/// Pieces remembered before the cache starts over.
+const CACHE_LIMIT: u64 = 1024
+/// Source tokens the encoder was trained on, without BOS and EOS.
+const MAX_SOURCE: u64 = 480
+
+pub fn Engine.new() -> Engine {
+    Engine {
+        store: ensi.store.Store.new()
+        reader: ensi.store.Reader.new()
+        work: ensi.model.Work.new()
+        job: Job { source: .English, width: 1, text: [], pieces: [], at: 0, search: .None, kept: [] }
+        cache: []
+    }
+}
+
+priv fn other(o: ensi.store.Owner) -> ensi.store.Owner {
+    if o == .English { .Sinhala } else { .English }
+}
+
+/// Whether the packs for translating from `source` are in.
+pub fn Engine.ready(e: Engine, source: ensi.store.Owner) -> bool {
+    let need = ensi.store.needed(source, other(source))
+    e.store.loaded & need == need
+}
+
+/// Plan the translation of `text`, dropping whatever was in progress.
+pub fn Engine.begin(mut e: Engine, source: ensi.store.Owner, width: u64, text: [u8]) {
+    e.job = Job {
+        source: source
+        width: width
+        text: text.to_vec()
+        pieces: ensi.text.split(text)
+        at: 0
+        search: .None
+        kept: []
+    }
+}
+
+priv fn Job.key(j: Job, i: u64) -> Vec<u8> {
+    let p = j.pieces[i]
+    let key: Vec<u8> = std.Vec.with_capacity(p.to - p.from + 1)
+    key.push(if j.source == .English { 'e' } else { 's' })
+    key.push_bytes(j.text[p.from..p.to])
+    key
+}
+
+/// Do a little work: read one piece, or write one token. Returns whether
+/// there is more to do.
+pub fn Engine.step(mut e: Engine) -> bool {
+    let .Some(search) = e.job.search.take() else { return e.next_piece() }
+    let running = search.step(e.store, mut e.work)
+    e.job.search = .Some(search)
+    if !running {
+        let text = e.partial()
+        e.finish(text)
+    }
+    running || e.job.at < e.job.pieces.len()
+}
+
+/// Skip finished pieces and start on the next one.
+priv fn Engine.next_piece(mut e: Engine) -> bool {
+    while e.job.at < e.job.pieces.len() {
+        let p = e.job.pieces[e.job.at]
+        let raw = e.job.text[p.from..p.to].to_vec()
+        if !ensi.text.has_letters(raw.view_of()) {
+            e.finish(raw)
+            continue
+        }
+        if e.cache.get_view(e.job.key(e.job.at)) is .Some(d) && d.width >= e.job.width {
+            e.job.at += 1
+            continue
+        }
+        let source = e.job.source
+        let target = other(source)
+        let masked = ensi.text.mask(raw.view_of(), e.store.vocabs[source.index()], e.store.vocabs[target.index()])
+        let ids: Vec<u32> = [ensi.vocab.BOS]
+        e.store.vocabs[source.index()].encode(masked.text.view_of(), mut ids)
+        ids.truncate(MAX_SOURCE + 1)
+        ids.push(ensi.vocab.EOS)
+        e.job.search = .Some(ensi.search.Search.start(e.store, mut e.work, source, target, ids.view_of(), e.job.width))
+        e.job.kept = masked.kept
+        return true
+    }
+    false
+}
+
+/// Remember the translation of the piece in progress and move on.
+priv fn Engine.finish(mut e: Engine, move text: Vec<u8>) {
+    if e.cache.len() >= CACHE_LIMIT {
+        e.cache.clear()
+    }
+    e.cache.insert(e.job.key(e.job.at), Done { width: e.job.width, text: text })
+    e.job.search = .None
+    e.job.at += 1
+}
+
+/// The piece in progress, as far as it is written.
+priv fn Engine.partial(e: Engine) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if e.job.search is .Some(s) {
+        let raw = e.store.vocabs[other(e.job.source).index()].decode(s.best())
+        ensi.text.unmask(raw.view_of(), e.job.kept, mut out)
+    }
+    out
+}
+
+/// The translation so far. A piece that is being refined keeps its earlier
+/// translation until the better one is complete.
+pub fn Engine.output(e: Engine) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let from = 0u64
+    for i in 0..e.job.pieces.len() {
+        let p = e.job.pieces[i]
+        let known = e.cache.get_view(e.job.key(i))
+        if known is .None && i > e.job.at {
+            break
+        }
+        out.push_bytes(e.job.text[from..p.from])
+        match known {
+            .Some(d) => out.push_bytes(d.text.view_of())
+            .None => out.push_bytes(e.partial().view_of())
+        }
+        from = p.to
+        if i + 1 == e.job.pieces.len() {
+            out.push_bytes(e.job.text[from..e.job.text.len()])
+        }
+    }
+    out
+}

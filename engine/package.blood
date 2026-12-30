@@ -1,0 +1,5 @@
+Package {
+    name: "ensi"
+    version: "0.1.0"
+    ffi: Ffi { symbols: ["ensi_new", "ensi_free", "ensi_feed", "ensi_begin", "ensi_step", "ensi_output"] }
+}

@@ -1,0 +1,324 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KD Jayakody
+
+namespace ensi.text
+
+// Everything between what a person types and what the model reads: cutting
+// text into sentences, and hiding symbols the model would only garble.
+
+/// A stretch of text to translate. What lies between two pieces is copied.
+@derive(Copy)
+pub struct Piece {
+    from: u64
+    to: u64
+}
+
+/// Shorter sentences are joined with the next one, for context.
+const SHORT: u64 = 24
+/// A sentence longer than this many characters is cut at a space.
+const LONG: u64 = 320
+
+priv fn in_range(c: u32, lo: u32, hi: u32) -> bool {
+    c >= lo && c <= hi
+}
+
+@inline(always)
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// Cut `text` into lines and sentences. Whitespace stays outside the pieces.
+pub fn split(text: [u8]) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let from = 0u64
+    let at = 0u64
+    let chars = 0u64
+    // The last place a long sentence may be cut, and the characters before it.
+    let space = 0u64
+    let before_space = 0u64
+    while at < text.len {
+        let b = text[at]
+        if b == '\n' || b == '\r' || (chars >= SHORT && ends_sentence(text, from, at)) {
+            add_piece(text, from, at, mut out)
+            from = at + 1
+            at = from
+            chars = 0
+            space = 0
+            continue
+        }
+        if b == ' ' {
+            space = at
+            before_space = chars
+        }
+        if chars == LONG {
+            let cut = if space > from { space } else { at }
+            add_piece(text, from, cut, mut out)
+            chars = if space > from { chars - before_space } else { 0 }
+            from = cut
+            space = 0
+        }
+        chars += 1
+        at += ensi.utf8.width(b)
+    }
+    add_piece(text, from, text.len, mut out)
+    out
+}
+
+/// Add `from..to` without the spaces around it.
+priv fn add_piece(text: [u8], from: u64, to: u64, mut out: Vec<Piece>) {
+    let start = from
+    let end = std.num.min(to, text.len)
+    while start < end && is_space(text[start]) {
+        start += 1
+    }
+    while end > start && is_space(text[end - 1]) {
+        end -= 1
+    }
+    if start < end {
+        out.push(Piece { from: start, to: end })
+    }
+}
+
+/// Whether the space at `at` follows the end of a sentence.
+priv fn ends_sentence(text: [u8], from: u64, at: u64) -> bool {
+    if text[at] != ' ' {
+        return false
+    }
+    let i = at
+    // Look through closing quotes and brackets.
+    while i > from {
+        let start = ensi.utf8.before(text, i)
+        let c = ensi.utf8.at(text, start).code
+        if c == '!' || c == '?' || c == 0x2026 {
+            return true
+        }
+        if c == '.' {
+            return !is_abbreviation(text, from, start)
+        }
+        if c != '"' && c != ')' && c != '\'' && c != 0x201D && c != 0x2019 {
+            return false
+        }
+        i = start
+    }
+    false
+}
+
+/// `Dr.`, `a.m.` and `3.` do not end a sentence.
+priv fn is_abbreviation(text: [u8], from: u64, dot: u64) -> bool {
+    let start = dot
+    let chars = 0u64
+    while start > from && text[start - 1] != ' ' {
+        start = ensi.utf8.before(text, start)
+        if text[start] == '.' {
+            return true
+        }
+        chars += 1
+    }
+    if chars < 3 {
+        return true
+    }
+    let titles: [[u8]; 3] = [b"Mrs", b"Prof", b"Rev"]
+    for t in titles {
+        if std.slice.eq(text[start..dot], t) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether there is anything to translate: a letter of either language.
+pub fn has_letters(text: [u8]) -> bool {
+    for i in 0..text.len {
+        let b = text[i]
+        // 0xE0 leads the block that holds Sinhala, 0xC3 to 0xC9 accented Latin.
+        if in_range((b | 0x20).to_u32(), 'a', 'z') || b == 0xE0 || in_range(b.to_u32(), 0xC3, 0xC9) {
+            return true
+        }
+    }
+    false
+}
+
+// ---- symbols ----
+
+/// Text for the model, and the originals behind its `<e0>`..`<e31>` marks.
+pub struct Masked {
+    text: Vec<u8>
+    kept: Vec<Vec<u8>>
+}
+
+const MARKS: u64 = 32
+
+priv fn is_odd_space(c: u32) -> bool {
+    c == 0x09 || c == 0xA0 || c == 0x1680 || in_range(c, 0x2000, 0x200A) || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// Controls and direction marks. ZWNJ and ZWJ stay: Sinhala is spelled with them.
+priv fn is_invisible(c: u32) -> bool {
+    c < 0x20 || in_range(c, 0x7F, 0x9F) || c == 0xAD || c == 0x034F || c == 0x200B || c == 0x200E || c == 0x200F || in_range(c, 0x202A, 0x202E) || in_range(c, 0x2060, 0x2069) || c == 0xFEFF
+}
+
+priv fn is_pictograph(c: u32) -> bool {
+    in_range(c, 0x1F000, 0x1FAFF) || in_range(c, 0x2300, 0x23FF) || in_range(c, 0x2460, 0x27FF) || in_range(c, 0x2800, 0x297F) || in_range(c, 0x2B00, 0x2BFF) || in_range(c, 0x3200, 0x33FF) || in_range(c, 0xE000, 0xF8FF) || in_range(c, 0x1D000, 0x1D3FF)
+}
+
+/// Follows a base character: accents, variation selectors and vowel signs.
+priv fn is_mark(c: u32) -> bool {
+    if in_range(c, 0x0900, 0x0D7F) {
+        let i = c & 0x7F
+        return i < 4 || i == 0x3C || in_range(i, 0x3E, 0x4D) || in_range(i, 0x55, 0x57) || in_range(i, 0x62, 0x63)
+    }
+    in_range(c, 0x0300, 0x036F) || in_range(c, 0x0D81, 0x0D83) || in_range(c, 0x0DCA, 0x0DDF) || in_range(c, 0x0DF2, 0x0DF3) || in_range(c, 0x20D0, 0x20F0) || in_range(c, 0xFE00, 0xFE0F) || in_range(c, 0xFE20, 0xFE2F) || in_range(c, 0x1F3FB, 0x1F3FF) || in_range(c, 0xE0020, 0xE01EF)
+}
+
+/// Symbols and punctuation, as opposed to letters and digits.
+priv fn is_symbol(c: u32) -> bool {
+    (in_range(c, 0xA1, 0xBF) && c != 0xAA && c != 0xB5 && c != 0xBA) || c == 0xD7 || c == 0xF7 || in_range(c, 0x2010, 0x2BFF) || in_range(c, 0x3001, 0x303F)
+}
+
+/// Punctuation the model should translate when it knows it.
+priv fn is_punctuation(c: u32) -> bool {
+    c == 0xA1 || c == 0xAB || c == 0xB7 || c == 0xBB || c == 0xBF || in_range(c, 0x0964, 0x0965) || in_range(c, 0x2010, 0x2027) || in_range(c, 0x2030, 0x205E) || in_range(c, 0x3001, 0x303F)
+}
+
+priv fn is_foreign(c: u32, source: ensi.vocab.Vocab, target: ensi.vocab.Vocab) -> bool {
+    if c < 0x80 || is_mark(c) || is_odd_space(c) || is_invisible(c) || c == 0x200C || c == 0x200D {
+        return false
+    }
+    let known = source.knows(c)
+    if is_symbol(c) && !(known && is_punctuation(c)) {
+        !known || !target.knows(c)
+    } else {
+        !known
+    }
+}
+
+/// Bytes of the symbol at `at` that must pass through as it is, or 0.
+priv fn symbol_len(text: [u8], at: u64, source: ensi.vocab.Vocab, target: ensi.vocab.Vocab) -> u64 {
+    let c = ensi.utf8.at(text, at)
+    let end = at + c.len
+    let next = if end < text.len { ensi.utf8.at(text, end).code } else { 0u32 }
+    let after = if next == 0xFE0F && end + 3 < text.len { ensi.utf8.at(text, end + 3).code } else { next }
+    let keycap = c.code < 0x80 && after == 0x20E3
+    let styled = c.code >= 0x80 && next == 0xFE0F
+    if !keycap && !styled && !is_pictograph(c.code) && !is_foreign(c.code, source, target) {
+        return 0
+    }
+    // Take marks, joined emoji and more of the same along.
+    while end < text.len {
+        let n = ensi.utf8.at(text, end)
+        if n.code == 0x200D && end + 3 < text.len {
+            end += 3 + ensi.utf8.at(text, end + 3).len
+        } else if is_mark(n.code) || is_pictograph(n.code) || is_foreign(n.code, source, target) {
+            end += n.len
+        } else {
+            break
+        }
+    }
+    end - at
+}
+
+priv fn is_latin(c: u32) -> bool {
+    in_range(c | 0x20, 'a', 'z') || (in_range(c, 0xC0, 0x17E) && c != 0xD7 && c != 0xF7)
+}
+
+/// Curly, grave and prime marks people use as an apostrophe.
+priv fn is_apostrophe(c: u32) -> bool {
+    c == 0x2019 || c == 0x2018 || c == 0x02BB || c == 0x02BC || c == '`' || c == 0xB4 || c == 0x2032 || c == 0x02B9 || c == 0xFF07 || c == 0x201B
+}
+
+/// Whether the mark between `prev` and `next` (0 at the ends) is an apostrophe.
+priv fn joins_word(prev: u32, next: u32) -> bool {
+    let closes = next == 0 || next == ' ' || next == '.' || next == ',' || next == '!' || next == '?' || next == ';' || next == ':'
+    let opens = prev == 0 || prev == ' '
+    (is_latin(prev) && (is_latin(next) || closes)) || (opens && is_latin(next))
+}
+
+/// Prepare one piece for the model.
+pub fn mask(raw: [u8], source: ensi.vocab.Vocab, target: ensi.vocab.Vocab) -> Masked {
+    let out = Masked { text: std.Vec.with_capacity(raw.len + 16), kept: [] }
+    let prev = 0u32
+    let at = 0u64
+    while at < raw.len {
+        let c = ensi.utf8.at(raw, at)
+        let next = if at + c.len < raw.len { ensi.utf8.at(raw, at + c.len).code } else { 0u32 }
+        if is_apostrophe(c.code) && joins_word(prev, next) {
+            out.text.push('\'')
+            prev = c.code
+            at += c.len
+            continue
+        }
+        let len = symbol_len(raw, at, source, target)
+        if len > 0 {
+            // One mark covers neighbours too, with the spaces between them.
+            let end = at + len
+            while end < raw.len {
+                let next = end
+                while next < raw.len && raw[next] == ' ' {
+                    next += 1
+                }
+                let more = if next < raw.len { symbol_len(raw, next, source, target) } else { 0u64 }
+                if more == 0 {
+                    break
+                }
+                end = next + more
+            }
+            out.keep(raw[at..end])
+            prev = 0
+            at = end
+            continue
+        }
+        if is_odd_space(c.code) {
+            out.text.push(' ')
+        } else if !is_invisible(c.code) {
+            out.text.push_bytes(raw[at..at + c.len])
+        }
+        prev = c.code
+        at += c.len
+    }
+    out
+}
+
+/// Put a mark in the text instead of `original`.
+priv fn Masked.keep(mut m: Masked, original: [u8]) {
+    let id = 0u64
+    while id < m.kept.len() && !std.slice.eq(m.kept[id].view_of(), original) {
+        id += 1
+    }
+    if id == m.kept.len() {
+        if id == MARKS {
+            m.text.push_bytes(original)
+            return
+        }
+        m.kept.push(original.to_vec())
+    }
+    m.text.push_bytes(b"<e")
+    m.text.push_u64(id)
+    m.text.push('>')
+}
+
+/// Append `text` from the model to `out`, with the marks turned back.
+pub fn unmask(text: [u8], kept: Vec<Vec<u8>>, mut out: Vec<u8>) {
+    let at = 0u64
+    while at < text.len {
+        if ensi.utf8.has(text, at, b"<nl>") {
+            out.push('\n')
+            at += 4
+            continue
+        }
+        if ensi.utf8.has(text, at, b"<e") {
+            let id = 0u64
+            let i = at + 2
+            while i < text.len && i < at + 4 && text[i] >= '0' && text[i] <= '9' {
+                id = id * 10 + (text[i] - '0').to_u64()
+                i += 1
+            }
+            if i > at + 2 && i < text.len && text[i] == '>' && id < kept.len() {
+                out.push_bytes(kept[id].view_of())
+                at = i + 1
+                continue
+            }
+        }
+        out.push(text[at])
+        at += 1
+    }
+}
