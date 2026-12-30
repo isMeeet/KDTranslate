@@ -3,7 +3,9 @@
 Translates as you type. The engine is written in [Blood](https://blood-lang.org)
 and compiled to WebAssembly. Text never leaves the device.
 
-By [KD Jayakody](https://github.com/kdjayakody).
+**Try it: <https://kdjayakody.github.io/sinhala-translate/>**
+
+Engine and web page written by [KD Jayakody](https://github.com/kdjayakody).
 
 - The engine is 114 KB (52 KB gzipped).
 - Short sentences appear in about 40 to 80 ms on an Apple silicon Mac.
@@ -71,9 +73,5 @@ Copyright 2026 KD Jayakody. Licensed under the [Apache License 2.0](LICENSE):
 you may use, change and share it, also commercially, if you keep the license and
 the [NOTICE](NOTICE).
 
-## Credits
-
-The model files, their format and the network design come from
-[tinytranslate](https://github.com/dkaraush/tinytranslate) by dkaraush, also
-under the Apache License 2.0 (see `web/models/LICENSE`). The engine here is a new
-implementation in Blood.
+The model files in `web/models` are from
+[tinytranslate](https://github.com/dkaraush/tinytranslate) (Apache-2.0).

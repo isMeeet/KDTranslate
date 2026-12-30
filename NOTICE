@@ -1,9 +1,5 @@
 English-Sinhala Translate
 Copyright 2026 KD Jayakody
 
-This product includes model files from tinytranslate
-(https://github.com/dkaraush/tinytranslate) by dkaraush, licensed under the
-Apache License 2.0. They are in web/models.
-
-The engine is a new implementation in Blood of the network design and model
-file format used by tinytranslate.
+The model files in web/models are from tinytranslate
+(https://github.com/dkaraush/tinytranslate), Apache License 2.0.
