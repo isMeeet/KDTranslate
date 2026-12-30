@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KD Jayakody
+
+namespace ensi.vocab.tests
+
+priv fn vocab(pieces: [(str, f32)]) -> ensi.vocab.Vocab {
+    let v = ensi.vocab.Vocab.new()
+    for i in 0..ensi.vocab.RESERVED {
+        v.add(std.bytes.of_str(if i == 4 { "<nl>" } else { "<r$i>" }).view_of(), 0.0)
+    }
+    for (text, score) in pieces {
+        v.add(std.bytes.of_str(text).view_of(), score)
+    }
+    v.finish()
+    v
+}
+
+priv fn encode(v: ensi.vocab.Vocab, text: str) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    v.encode(std.bytes.of_str(text).view_of(), mut ids)
+    ids
+}
+
+test "the split with the best total score wins" {
+    let v = vocab([("▁", -9.0), ("▁ab", -2.0), ("c", -2.0), ("▁a", -1.0), ("bc", -1.5), ("a", -9.0), ("b", -9.0)])
+    assert encode(v, "abc") == [122, 123]
+    assert encode(v, "ab") == [120]
+    assert encode(v, "").is_empty()
+}
+
+test "control symbols become one token" {
+    let v = vocab([("▁a", -1.0), ("a", -2.0), ("▁", -3.0)])
+    let ids = encode(v, "a<nl>a")
+    assert ids[0] == 119 && ids[1] == 4
+}
+
+test "unknown characters fall back to bytes" {
+    let v = vocab([("▁", -1.0), ("<0xE0>", 0.0), ("<0xB6>", 0.0), ("<0x85>", 0.0)])
+    let ids = encode(v, "අ")
+    assert ids == [119, 120, 121, 122]
+    let back = v.decode(ids.view_of())
+    assert std.text.from_utf8_lossy(back.view_of()).trim() == "අ"
+}
+
+test "decoding joins pieces and restores spaces" {
+    let v = vocab([("▁go", -1.0), ("ing", -1.0), ("▁home", -1.0)])
+    let back = v.decode([119u32, 120, 121])
+    assert std.text.from_utf8_lossy(back.view_of()).trim() == "going home"
+}
+
+test "known characters are found" {
+    let v = vocab([("▁අම", -1.0), ("é", -1.0)])
+    assert v.knows('a') && v.knows(0x0D85) && v.knows(0xE9)
+    assert !v.knows(0x4E00)
+}

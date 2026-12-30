@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KD Jayakody
+
+namespace ensi.wasm.tests
+
+test "bad handles and early calls are refused" {
+    assert ensi.wasm.step(12345) == -1
+    assert !ensi.wasm.free(12345)
+    let h = ensi.wasm.new()
+    assert h != 0
+    assert ensi.wasm.begin(h, 0, 1, b"hello") == -3
+    assert ensi.wasm.step(h) == 0
+    assert ensi.wasm.feed(h, b"TT") == 0
+    assert ensi.wasm.feed(h, b"PACK99, and then something else entirely") == -2
+    assert ensi.wasm.free(h)
+    assert ensi.wasm.step(h) == -1
+}

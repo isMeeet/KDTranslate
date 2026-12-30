@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KD Jayakody
+
+namespace ensi.kernels.tests
+
+// Every SIMD kernel is compared with the plain formula it stands for.
+
+/// Small repeatable pseudo-random numbers in -1..1.
+@overflow(wrap)
+priv fn noise(i: u64) -> f32 {
+    let h = (i + 1) * 0x9E3779B97F4A7C15u64
+    let m = (h ^ (h >> 29)) * 0xBF58476D1CE4E5B9u64
+    ((m >> 40) % 20001).to_f32() / 10000.0 - 1.0
+}
+
+priv fn noisy(n: u64, seed: u64) -> Vec<f32> {
+    std.Vec.from_fn(n, { i => noise(i + seed * 100003) })
+}
+
+/// Weight `[row][col]` decoded straight from the packed form.
+priv fn weight(m: ensi.kernels.Mat, row: u64, col: u64) -> f32 {
+    let p = row / 16
+    let lane = row % 16
+    match m.kind {
+        .Dense => m.s[p * 16 * m.cols + col * 16 + lane]
+        .Nibble => {
+            let b = m.w[p * 8 * m.cols + col / 2 * 16 + ensi.kernels.lane_of(lane)]
+            let n = if col % 2 == 0 { b & 15 } else { b >> 4 }
+            (n.to_f32() - 7.0) * m.s[p * (m.cols / 64) * 16 + col / 64 * 16 + lane]
+        }
+        .Ternary => {
+            let b = m.w[p * 4 * m.cols + col / 4 * 16 + ensi.kernels.lane_of(lane)]
+            let n = if col % 4 < 2 { b & 15 } else { b >> 4 }
+            let v = m.lut[col % 2 * 16 + n.to_u64()].to_f32()
+            (if v > 127.0 { v - 256.0 } else { v }) * m.s[p * (m.cols / 64) * 16 + col / 64 * 16 + lane]
+        }
+        .Empty => 0.0
+    }
+}
+
+priv fn sample(kind: ensi.kernels.Kind, rows: u64, cols: u64) -> ensi.kernels.Mat {
+    let bytes = match kind {
+        .Nibble => rows * cols / 2
+        .Ternary => rows * cols / 4
+        _ => 0
+    }
+    let scales = if kind == .Dense { rows * cols } else { rows * cols / 64 }
+    let lut = std.Vec.zeroed_u8(32)
+    let vals: [u8; 4] = [240u8, 251u8, 5u8, 16u8]
+    for i in 0..16u64 {
+        lut[i] = vals[i % 4]
+        lut[16 + i] = vals[i / 4]
+    }
+    ensi.kernels.Mat {
+        kind: kind
+        rows: rows
+        cols: cols
+        w: std.Vec.from_fn(bytes, { i => ((noise(i) + 1.0) * 127.4).to_u8() })
+        s: std.Vec.from_fn(scales, { i => noise(i + 77) * 0.1 })
+        lut: lut
+    }
+}
+
+priv fn close(a: f32, b: f32, tol: f32) -> bool {
+    std.f32.abs(a - b) <= tol
+}
+
+priv fn check_kind(kind: ensi.kernels.Kind) {
+    let m = sample(kind, 32, 128)
+    let x = noisy(5 * 128, 5)
+    let y = noisy(5 * 32, 6)
+    let q = ensi.kernels.Quant.new()
+    ensi.kernels.matmul(m, mut q, x.view_of(), 5, mut y[0..160])
+    for r in 0..5u64 {
+        for o in 0..32u64 {
+            let want = 0.0f32
+            for c in 0..128u64 {
+                let v = if kind == .Dense {
+                    x[r * 128 + c]
+                } else {
+                    q.x[r * 128 + c].to_f32() * q.step[r * 2 + c / 64]
+                }
+                want += weight(m, o, c) * v
+            }
+            assert close(y[r * 32 + o], want, 0.0005)
+        }
+    }
+}
+
+test "dense panels equal the plain product" {
+    check_kind(.Dense)
+}
+
+test "nibble panels equal the plain product" {
+    check_kind(.Nibble)
+}
+
+test "ternary panels equal the plain product" {
+    check_kind(.Ternary)
+}
+
+test "integer sums survive the largest weights and inputs" {
+    let m = sample(.Nibble, 16, 64)
+    for i in 0..m.w.len() {
+        m.w[i] = 255
+    }
+    for i in 0..m.s.len() {
+        m.s[i] = 1.0
+    }
+    let x: Vec<f32> = std.Vec.filled(64, 1.0f32)
+    let y: Vec<f32> = std.Vec.filled(16, 0.0f32)
+    let q = ensi.kernels.Quant.new()
+    ensi.kernels.matmul(m, mut q, x.view_of(), 1, mut y[0..16])
+    assert close(y[0], 512.0, 0.01)
+    assert close(y[15], 512.0, 0.01)
+}
+
+test "quantised values stay within half a step" {
+    let x = noisy(128, 9)
+    let q = ensi.kernels.Quant.new()
+    ensi.kernels.quantise(mut q, x.view_of(), 1, 128)
+    for i in 0..128u64 {
+        assert close(q.x[i].to_f32() * q.step[i / 64], x[i], q.step[i / 64] * 0.5001)
+    }
+    let zero: Vec<f32> = std.Vec.filled(64, 0.0f32)
+    ensi.kernels.quantise(mut q, zero.view_of(), 1, 64)
+    assert q.x[0] == 0 && q.step[0] == 0.0
+}
+
+test "vector maths matches the scalar functions" {
+    let x = noisy(64, 1)
+    let w = noisy(64, 2)
+    for i in 0..64u64 {
+        x[i] = x[i] * 8.0
+    }
+    let sum = 0.0f32
+    let squares = 0.0f32
+    let exps = 0.0f32
+    for i in 0..64u64 {
+        sum += x[i] * w[i]
+        squares += x[i] * x[i]
+        exps += std.f32.exp(x[i])
+    }
+    assert close(ensi.kernels.dot(x.view_of(), w.view_of()), sum, 0.001)
+    assert close(ensi.kernels.log_sum_exp(x.view_of()), std.f32.ln(exps), 0.0001)
+
+    let normed = noisy(64, 3)
+    ensi.kernels.rms_norm(x.view_of(), w.view_of(), mut normed[0..64])
+    let rms = std.f32.sqrt(squares / 64.0)
+    let gated = x.clone()
+    ensi.kernels.swiglu(mut gated[0..64], w.view_of())
+    let probs = x.clone()
+    ensi.kernels.softmax(mut probs[0..64])
+    let plain = x.clone()
+    ensi.kernels.silu(mut plain[0..64])
+    for i in 0..64u64 {
+        assert close(normed[i], x[i] / rms * w[i], 0.0001)
+        let silu = x[i] / (1.0 + std.f32.exp(-x[i]))
+        assert close(plain[i], silu, 0.0001)
+        assert close(gated[i], silu * w[i], 0.0001)
+        assert close(probs[i], std.f32.exp(x[i]) / exps, 0.0001)
+    }
+}

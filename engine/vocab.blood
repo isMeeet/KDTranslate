@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KD Jayakody
+
+namespace ensi.vocab
+
+// Unigram tokenizer (SentencePiece style): the best split of a text is the
+// one whose pieces have the highest total log-probability.
+
+pub const PAD: u32 = 0
+pub const BOS: u32 = 1
+pub const EOS: u32 = 2
+pub const UNK: u32 = 3
+/// Ids below this are control symbols such as `<nl>` and `<e0>`.
+pub const RESERVED: u32 = 119
+
+const NONE: u32 = 0xFFFF_FFFF
+/// Longest control symbol, `</blockquote>`.
+const MAX_SYMBOL: u64 = 13
+/// Log-probability of a character no piece covers.
+const UNKNOWN_SCORE: f64 = -100.0
+
+pub struct Vocab {
+    /// Spelling of every piece, back to back.
+    arena: Vec<u8>,
+    /// Piece `i` ends at `ends[i + 1]` and starts at `ends[i]`.
+    ends: Vec<u32>,
+    scores: Vec<f32>,
+    /// Open-addressed hash table from spelling to id.
+    table: Vec<u32>,
+    /// Id of the fallback piece of each byte.
+    byte_ids: Vec<u32>,
+    /// Sorted non-ASCII characters the pieces can spell.
+    chars: Vec<u32>,
+    longest: u64
+    /// The model expects collapsed spaces and folded full-width letters.
+    collapse: bool
+}
+
+pub fn Vocab.new() -> Vocab {
+    Vocab { arena: [], ends: [0u32], scores: [], table: [], byte_ids: [], chars: [], longest: 1, collapse: false }
+}
+
+pub fn Vocab.len(v: Vocab) -> u64 {
+    v.scores.len()
+}
+
+/// Append the next piece.
+pub fn Vocab.add(mut v: Vocab, piece: [u8], score: f32) {
+    v.arena.push_bytes(piece)
+    v.ends.push(v.arena.len().to_u32())
+    v.scores.push(score)
+}
+
+pub fn Vocab.piece(v: Vocab, id: u32) -> [u8] {
+    v.arena[v.ends[id.to_u64()].to_u64()..v.ends[id.to_u64() + 1].to_u64()]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hash_step(h: u32, b: u8) -> u32 {
+    (h ^ b.to_u32()) * 0x0100_0193u32
+}
+
+const HASH_START: u32 = 0x811C_9DC5
+
+priv fn hex_digit(b: u8) -> u32 {
+    if b <= '9' { (b - '0').to_u32() } else { (b - 'A').to_u32() + 10 }
+}
+
+/// The byte a fallback piece such as `<0x0A>` stands for.
+priv fn fallback_byte(piece: [u8]) -> Option<u8> {
+    if piece.len == 6 && ensi.utf8.has(piece, 0, b"<0x") {
+        .Some((hex_digit(piece[3]) * 16 + hex_digit(piece[4])).to_u8())
+    } else {
+        .None
+    }
+}
+
+/// Build the lookup tables once every piece is in.
+pub fn Vocab.finish(mut v: Vocab) {
+    let slots = 4u64
+    while slots < v.len() * 2 {
+        slots *= 2
+    }
+    v.table = std.Vec.filled(slots, NONE)
+    v.byte_ids = std.Vec.filled(256, UNK)
+    for i in 0..v.len() {
+        let id = i.to_u32()
+        let from = v.ends[i].to_u64()
+        let to = v.ends[i + 1].to_u64()
+        let slot = v.slot_of(v.arena[from..to], hash_of(v.arena[from..to]))
+        v.table[slot] = id
+        if fallback_byte(v.arena[from..to]) is .Some(b) {
+            v.byte_ids[b.to_u64()] = id
+        } else if id >= RESERVED {
+            v.longest = std.num.max(v.longest, to - from)
+            note_chars(v.arena[from..to], mut v.chars)
+        }
+    }
+    v.chars.sort()
+    let kept = 0u64
+    for i in 0..v.chars.len() {
+        if kept == 0 || v.chars[kept - 1] != v.chars[i] {
+            v.chars[kept] = v.chars[i]
+            kept += 1
+        }
+    }
+    v.chars.truncate(kept)
+}
+
+priv fn note_chars(piece: [u8], mut chars: Vec<u32>) {
+    let at = 0u64
+    while at < piece.len {
+        let c = ensi.utf8.at(piece, at)
+        // Skipping a repeat of the last one keeps the list short to sort.
+        if c.code >= 0x80 && c.code != 0x2581 && (chars.is_empty() || chars[chars.len() - 1] != c.code) {
+            chars.push(c.code)
+        }
+        at += c.len
+    }
+}
+
+priv fn hash_of(piece: [u8]) -> u32 {
+    let h = HASH_START
+    for i in 0..piece.len {
+        h = hash_step(h, piece[i])
+    }
+    h
+}
+
+/// The slot that holds `piece`, or the empty one where it belongs.
+priv fn Vocab.slot_of(v: Vocab, piece: [u8], hash: u32) -> u64 {
+    let mask = v.table.len() - 1
+    let slot = hash.to_u64() & mask
+    while v.table[slot] != NONE && !std.slice.eq(v.piece(v.table[slot]), piece) {
+        slot = (slot + 1) & mask
+    }
+    slot
+}
+
+/// Whether some piece can spell `code`.
+pub fn Vocab.knows(v: Vocab, code: u32) -> bool {
+    if code < 0x80 {
+        return true
+    }
+    let lo = 0u64
+    let hi = v.chars.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if v.chars[mid] < code {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo < v.chars.len() && v.chars[lo] == code
+}
+
+/// The control symbol at the start of `text`.
+priv fn Vocab.symbol(v: Vocab, text: [u8]) -> Option<u32> {
+    for i in 1..std.num.min(MAX_SYMBOL, text.len) {
+        if text[i] == '>' {
+            let id = v.table[v.slot_of(text[0..i + 1], hash_of(text[0..i + 1]))]
+            return if id >= 4 && id < RESERVED { .Some(id) } else { .None }
+        }
+    }
+    .None
+}
+
+/// Append the ids of `text` to `out`.
+pub fn Vocab.encode(v: Vocab, text: [u8], mut out: Vec<u32>) {
+    let from = 0u64
+    let end = text.len
+    if v.collapse {
+        while from < end && is_blank(text[from]) {
+            from += 1
+        }
+        while end > from && is_blank(text[end - 1]) {
+            end -= 1
+        }
+    }
+    let first = true
+    let seg: Vec<u8> = []
+    let at = from
+    while at < end {
+        if text[at] == '<' && v.symbol(text[at..end]) is .Some(id) {
+            v.normalise(text[from..at], first, false, mut seg)
+            if first {
+                mark_start(mut seg, true)
+                first = false
+            }
+            v.split(seg.view_of(), mut out)
+            out.push(id)
+            at += v.piece(id).len
+            from = at
+        } else {
+            at += 1
+        }
+    }
+    if from < end {
+        v.normalise(text[from..end], first, v.collapse, mut seg)
+        if first {
+            mark_start(mut seg, false)
+        }
+        v.split(seg.view_of(), mut out)
+    }
+}
+
+/// U+2581 stands for a space inside pieces.
+const SPACE: [u8; 3] = [0xE2u8, 0x96u8, 0x81u8]
+
+@inline(always)
+priv fn is_blank(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+/// Put a space mark in front, as the model saw at the start of every text.
+priv fn mark_start(mut seg: Vec<u8>, even_empty: bool) {
+    if (even_empty || !seg.is_empty()) && !ensi.utf8.has(seg.view_of(), 0, SPACE) {
+        let marked: Vec<u8> = std.Vec.with_capacity(seg.len() + 3)
+        marked.push_bytes(SPACE)
+        marked.push_bytes(seg.view_of())
+        seg = marked
+    }
+}
+
+priv fn Vocab.normalise(v: Vocab, raw: [u8], trim_start: bool, trim_end: bool, mut out: Vec<u8>) {
+    out.clear()
+    let after_space = trim_start
+    let at = 0u64
+    while at < raw.len {
+        let c = ensi.utf8.at(raw, at)
+        let blank = c.code == 0x20 || (v.collapse && (c.code == 0x09 || c.code == 0x3000))
+        if blank {
+            if !v.collapse || !after_space {
+                out.push_bytes(SPACE)
+            }
+            after_space = true
+        } else {
+            if v.collapse && c.code >= 0xFF01 && c.code <= 0xFF5E {
+                out.push((c.code - 0xFEE0).to_u8())
+            } else {
+                out.push_bytes(raw[at..at + c.len])
+            }
+            after_space = false
+        }
+        at += c.len
+    }
+    if trim_end && after_space && out.len() >= 3 {
+        out.truncate(out.len() - 3)
+    }
+}
+
+/// Viterbi search for the best split of `seg`.
+priv fn Vocab.split(v: Vocab, seg: [u8], mut out: Vec<u32>) {
+    let n = seg.len
+    let best: Vec<f64> = std.Vec.filled(n + 1, -1.0e300f64)
+    let prev: Vec<u32> = std.Vec.filled(n + 1, 0u32)
+    let ids: Vec<u32> = std.Vec.filled(n + 1, NONE)
+    best[0] = 0.0
+    let at = 0u64
+    while at < n {
+        let next = std.num.min(at + ensi.utf8.width(seg[at]), n)
+        let matched = false
+        // The hash grows byte by byte, so each prefix costs one step.
+        let h = HASH_START
+        for end in at + 1..std.num.min(at + v.longest, n) + 1 {
+            h = hash_step(h, seg[end - 1])
+            if end < n && !ensi.utf8.is_start(seg[end]) {
+                continue
+            }
+            let id = v.table[v.slot_of(seg[at..end], h)]
+            if id == NONE || id < RESERVED {
+                continue
+            }
+            matched = true
+            let score = best[at] + v.scores[id.to_u64()].to_f64()
+            if score > best[end] {
+                best[end] = score
+                prev[end] = at.to_u32()
+                ids[end] = id
+            }
+        }
+        if (!matched || best[next] < -1.0e299) && best[at] + UNKNOWN_SCORE > best[next] {
+            best[next] = best[at] + UNKNOWN_SCORE
+            prev[next] = at.to_u32()
+            ids[next] = NONE
+        }
+        at = next
+    }
+    // Walk back from the end, then turn the new ids around.
+    let start = out.len()
+    let pos = n
+    while pos > 0 {
+        let from = prev[pos].to_u64()
+        if ids[pos] != NONE {
+            out.push(ids[pos])
+        } else {
+            for i in 0..pos - from {
+                out.push(v.byte_ids[seg[pos - 1 - i].to_u64()])
+            }
+        }
+        pos = from
+    }
+    let lo = start
+    let hi = out.len()
+    while lo + 1 < hi {
+        hi -= 1
+        out.swap(lo, hi)
+        lo += 1
+    }
+}
+
+/// The text of `ids`, without the space mark of the first piece.
+pub fn Vocab.decode(v: Vocab, ids: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = std.Vec.with_capacity(ids.len * 6)
+    for i in 0..ids.len {
+        if ids[i] <= UNK || ids[i].to_u64() >= v.len() {
+            continue
+        }
+        let piece = v.piece(ids[i])
+        if fallback_byte(piece) is .Some(b) {
+            out.push(b)
+            continue
+        }
+        let at = 0u64
+        while at < piece.len {
+            if ensi.utf8.has(piece, at, SPACE) {
+                if !out.is_empty() {
+                    out.push(' ')
+                }
+                at += 3
+            } else {
+                out.push(piece[at])
+                at += 1
+            }
+        }
+    }
+    out
+}

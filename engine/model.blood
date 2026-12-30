@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KD Jayakody
+
+namespace ensi.model
+
+// The transformer: a 14-layer encoder that reads the source once, and an
+// 8-layer decoder that adds one token per step to one or more beams.
+
+const MODEL: u64 = ensi.store.MODEL
+const FFN: u64 = ensi.store.FFN
+const EMBED: u64 = ensi.store.EMBED
+const HEADS: u64 = ensi.store.HEADS
+const HEAD: u64 = ensi.store.HEAD
+const VOCAB: u64 = ensi.store.VOCAB
+const TAPS: u64 = ensi.store.TAPS
+/// Decoder self-attention shares one key and value between two heads.
+const KV: u64 = MODEL / 2
+const HALF: u64 = HEAD / 2
+
+/// Buffers reused by every layer, so a step allocates nothing.
+pub struct Work {
+    quant: ensi.kernels.Quant
+    /// Hidden states, one row per token or beam.
+    x: Vec<f32>
+    h: Vec<f32>
+    a: Vec<f32>
+    b: Vec<f32>
+    c: Vec<f32>
+    gate: Vec<f32>
+    up: Vec<f32>
+    scores: Vec<f32>
+    /// Cosines and sines of the rotary position code.
+    cos: Vec<f32>
+    sin: Vec<f32>
+}
+
+/// Entry `i` of the rotary table: position times the frequency of its lane.
+priv fn angle(i: u64) -> f32 {
+    let freq = std.f32.exp((i % HALF).to_f32() * -9.210340 / HALF.to_f32())
+    (i / HALF).to_f32() * freq
+}
+
+pub fn Work.new() -> Work {
+    let n = ensi.store.MAX_LEN * HALF
+    Work {
+        quant: ensi.kernels.Quant.new()
+        x: [], h: [], a: [], b: [], c: [], gate: [], up: [], scores: []
+        cos: std.Vec.from_fn(n, { i => std.f32.cos(angle(i)) })
+        sin: std.Vec.from_fn(n, { i => std.f32.sin(angle(i)) })
+    }
+}
+
+priv fn Work.reserve(mut w: Work, rows: u64, keys: u64) {
+    ensi.kernels.grow_f32(mut w.x, rows * MODEL)
+    ensi.kernels.grow_f32(mut w.h, rows * MODEL)
+    ensi.kernels.grow_f32(mut w.a, rows * MODEL)
+    ensi.kernels.grow_f32(mut w.b, rows * MODEL)
+    ensi.kernels.grow_f32(mut w.c, rows * MODEL)
+    ensi.kernels.grow_f32(mut w.gate, rows * FFN)
+    ensi.kernels.grow_f32(mut w.up, rows * FFN)
+    ensi.kernels.grow_f32(mut w.scores, keys + 4)
+}
+
+/// Rotate one head by its position.
+priv fn rotate(mut h: [f32], cos: [f32], sin: [f32]) {
+    let i = 0u64
+    while i < HALF {
+        let a = std.simd.f32x4.load_slice(h, i)
+        let b = std.simd.f32x4.load_slice(h, i + HALF)
+        let c = std.simd.f32x4.load_slice(cos, i)
+        let s = std.simd.f32x4.load_slice(sin, i)
+        std.simd.f32x4.store_slice(a * c - b * s, mut h, i)
+        std.simd.f32x4.store_slice(b * c + a * s, mut h, i + HALF)
+        i += 4
+    }
+}
+
+/// Normalise every head of `row`, and rotate it when it has a position.
+priv fn prepare(mut row: [f32], norm: [f32], cos: [f32], sin: [f32]) {
+    let at = 0u64
+    while at < row.len {
+        ensi.kernels.rms_norm_in(mut row[at..at + HEAD], norm)
+        if cos.len > 0 {
+            rotate(mut row[at..at + HEAD], cos, sin)
+        }
+        at += HEAD
+    }
+}
+
+/// Attention of one query row over `n` rows of keys and values.
+/// Keys may hold fewer heads than the query; neighbours then share one.
+priv fn attend(q: [f32], keys: [f32], values: [f32], n: u64, width: u64, mut scores: [f32], mut out: [f32]) {
+    let share = MODEL / width
+    let padded = (n + 3) / 4 * 4
+    for head in 0..HEADS {
+        let at = head * HEAD
+        let kv = head / share * HEAD
+        for t in 0..n {
+            scores[t] = ensi.kernels.dot(q[at..at + HEAD], keys[t * width + kv..t * width + kv + HEAD]) * 0.125
+        }
+        for t in n..padded {
+            scores[t] = -1000000000.0
+        }
+        ensi.kernels.softmax(mut scores[0..padded])
+        std.slice.fill(mut out[at..at + HEAD], 0.0f32)
+        for t in 0..n {
+            ensi.kernels.axpy(mut out[at..at + HEAD], scores[t], values[t * width + kv..t * width + kv + HEAD])
+        }
+    }
+}
+
+/// `h = norm(x)` for `n` rows.
+priv fn norm_rows(x: [f32], norm: [f32], n: u64, mut h: [f32]) {
+    for t in 0..n {
+        ensi.kernels.rms_norm(x[t * MODEL..(t + 1) * MODEL], norm, mut h[t * MODEL..(t + 1) * MODEL])
+    }
+}
+
+/// The slots of one layer: weights may be shared, norms never are.
+@derive(Copy)
+priv struct Layer {
+    decoder: bool
+    index: u64
+    weights: ensi.store.Owner
+    lang: ensi.store.Owner
+}
+
+@inline(always)
+priv fn Layer.slot(l: Layer, owner: ensi.store.Owner, p: ensi.store.Part) -> u64 {
+    if l.decoder { ensi.store.dec(owner, l.index, p) } else { ensi.store.enc(owner, l.index, p) }
+}
+
+/// Feed-forward block, then the language's low-rank adapter if it has one.
+priv fn feed_forward(s: ensi.store.Store, mut w: Work, l: Layer, norm: ensi.store.Part, n: u64) {
+    let cells = n * MODEL
+    norm_rows(w.x[0..cells], s.mats[l.slot(l.lang, norm)].s.view_of(), n, mut w.h[0..cells])
+    ensi.kernels.quantise(mut w.quant, w.h[0..cells], n, MODEL)
+    ensi.kernels.apply(s.mats[l.slot(l.weights, .Gate)], w.quant, w.h[0..cells], n, mut w.gate[0..n * FFN])
+    ensi.kernels.apply(s.mats[l.slot(l.weights, .Up)], w.quant, w.h[0..cells], n, mut w.up[0..n * FFN])
+    ensi.kernels.swiglu(mut w.gate[0..n * FFN], w.up[0..n * FFN])
+    ensi.kernels.matmul(s.mats[l.slot(l.weights, .Down)], mut w.quant, w.gate[0..n * FFN], n, mut w.a[0..cells])
+    ensi.kernels.axpy(mut w.x[0..cells], 1.0, w.a[0..cells])
+
+    let down = l.slot(l.lang, .LoraDown)
+    let rank = s.mats[down].rows
+    if rank == 0 {
+        return
+    }
+    norm_rows(w.x[0..cells], s.mats[l.slot(l.lang, .LoraNorm)].s.view_of(), n, mut w.h[0..cells])
+    ensi.kernels.matmul(s.mats[down], mut w.quant, w.h[0..cells], n, mut w.gate[0..n * rank])
+    ensi.kernels.silu(mut w.gate[0..n * rank])
+    ensi.kernels.matmul(s.mats[l.slot(l.lang, .LoraUp)], mut w.quant, w.gate[0..n * rank], n, mut w.a[0..cells])
+    ensi.kernels.axpy(mut w.x[0..cells], 1.0, w.a[0..cells])
+}
+
+/// Look up tokens and bring them to model width in `w.x`.
+priv fn embed(s: ensi.store.Store, mut w: Work, lang: ensi.store.Owner, ids: [u32]) {
+    let table = ensi.store.extra(lang, .Tokens)
+    for t in 0..ids.len {
+        ensi.store.read_row(s.mats[table], ids[t].to_u64(), mut w.h[t * EMBED..(t + 1) * EMBED])
+    }
+    let cells = ids.len * MODEL
+    ensi.kernels.matmul(s.mats[ensi.store.extra(lang, .EmbedIn)], mut w.quant, w.h[0..ids.len * EMBED], ids.len, mut w.x[0..cells])
+    let scale = std.f32.sqrt(MODEL.to_f32())
+    for i in 0..cells {
+        w.x[i] = w.x[i] * scale
+    }
+}
+
+/// What the decoder needs to know about a source text.
+pub struct Memory {
+    tokens: u64
+    /// Per decoder layer: keys of all tokens, then values.
+    kv: Vec<f32>
+}
+
+/// Read `ids` (with BOS and EOS) and prepare them for the decoder.
+pub fn encode(s: ensi.store.Store, mut w: Work, source: ensi.store.Owner, target: ensi.store.Owner, ids: [u32]) -> Memory {
+    let n = ids.len
+    let cells = n * MODEL
+    w.reserve(n, n)
+    embed(s, mut w, source, ids)
+
+    let taps: Vec<f32> = std.Vec.filled(TAPS * cells, 0.0f32)
+    let tap = 0u64
+    for layer in 0..ensi.store.ENC_LAYERS {
+        let weights = if layer < ensi.store.ENC_SHARED_FROM { source } else { ensi.store.Owner.Shared }
+        let l = Layer { decoder: false, index: layer, weights, lang: source }
+        norm_rows(w.x[0..cells], s.mats[l.slot(source, .Norm1)].s.view_of(), n, mut w.h[0..cells])
+        ensi.kernels.quantise(mut w.quant, w.h[0..cells], n, MODEL)
+        ensi.kernels.apply(s.mats[l.slot(weights, .SelfQ)], w.quant, w.h[0..cells], n, mut w.a[0..cells])
+        ensi.kernels.apply(s.mats[l.slot(weights, .SelfK)], w.quant, w.h[0..cells], n, mut w.b[0..cells])
+        ensi.kernels.apply(s.mats[l.slot(weights, .SelfV)], w.quant, w.h[0..cells], n, mut w.c[0..cells])
+        for t in 0..n {
+            let cos = w.cos[t * HALF..(t + 1) * HALF]
+            let sin = w.sin[t * HALF..(t + 1) * HALF]
+            prepare(mut w.a[t * MODEL..(t + 1) * MODEL], s.mats[l.slot(weights, .SelfQNorm)].s.view_of(), cos, sin)
+            prepare(mut w.b[t * MODEL..(t + 1) * MODEL], s.mats[l.slot(weights, .SelfKNorm)].s.view_of(), cos, sin)
+        }
+        for t in 0..n {
+            attend(w.a[t * MODEL..(t + 1) * MODEL], w.b[0..cells], w.c[0..cells], n, MODEL, mut w.scores[0..n + 4], mut w.h[t * MODEL..(t + 1) * MODEL])
+        }
+        ensi.kernels.matmul(s.mats[l.slot(weights, .SelfO)], mut w.quant, w.h[0..cells], n, mut w.a[0..cells])
+        ensi.kernels.axpy(mut w.x[0..cells], 1.0, w.a[0..cells])
+        feed_forward(s, mut w, l, .Norm2, n)
+
+        // The decoder mixes the outputs after layers 2, 5, 8, 11 and 14.
+        if layer + 1 == (tap + 1) * ensi.store.ENC_LAYERS / TAPS {
+            norm_rows(w.x[0..cells], s.mats[ensi.store.extra(source, .EncNorm)].s.view_of(), n, mut taps[tap * cells..(tap + 1) * cells])
+            tap += 1
+        }
+    }
+    cross_memory(s, mut w, target, taps, n)
+}
+
+/// Keys and values of the encoder output for every decoder layer.
+priv fn cross_memory(s: ensi.store.Store, mut w: Work, target: ensi.store.Owner, taps: Vec<f32>, n: u64) -> Memory {
+    let cells = n * MODEL
+    let kv: Vec<f32> = std.Vec.filled(ensi.store.DEC_LAYERS * 2 * cells, 0.0f32)
+    let depth = ensi.store.extra(target, .Depth)
+    for layer in 0..ensi.store.DEC_LAYERS {
+        let weights = if layer < ensi.store.DEC_SHARED { ensi.store.Owner.Shared } else { target }
+        let l = Layer { decoder: true, index: layer, weights, lang: target }
+        let total = 0.0f32
+        for k in 0..TAPS {
+            total += std.f32.exp(s.mats[depth].s[layer * TAPS + k])
+        }
+        std.slice.fill(mut w.h[0..cells], 0.0f32)
+        for k in 0..TAPS {
+            let share = std.f32.exp(s.mats[depth].s[layer * TAPS + k]) / total
+            ensi.kernels.axpy(mut w.h[0..cells], share, taps[k * cells..(k + 1) * cells])
+        }
+        let at = layer * 2 * cells
+        ensi.kernels.quantise(mut w.quant, w.h[0..cells], n, MODEL)
+        ensi.kernels.apply(s.mats[l.slot(weights, .CrossK)], w.quant, w.h[0..cells], n, mut kv[at..at + cells])
+        ensi.kernels.apply(s.mats[l.slot(weights, .CrossV)], w.quant, w.h[0..cells], n, mut kv[at + cells..at + 2 * cells])
+        prepare(mut kv[at..at + cells], s.mats[l.slot(weights, .CrossKNorm)].s.view_of(), w.cos[0..0], w.sin[0..0])
+    }
+    Memory { tokens: n, kv: kv }
+}
+
+/// Self-attention keys and values of the beams, by cache slot.
+pub struct Cache {
+    /// Tokens written to every slot in use.
+    steps: u64
+    capacity: u64
+    data: Vec<f32>
+}
+
+pub fn Cache.new() -> Cache {
+    Cache { steps: 0, capacity: 0, data: [] }
+}
+
+const PLANES: u64 = ensi.store.DEC_LAYERS * 2
+
+/// Forget everything and make room for `slots` beams of `capacity` tokens.
+pub fn Cache.reset(mut c: Cache, slots: u64, capacity: u64) {
+    c.steps = 0
+    c.capacity = capacity
+    ensi.kernels.grow_f32(mut c.data, slots * PLANES * capacity * KV)
+}
+
+/// Copy the tokens of slot `from` to slot `to`.
+pub fn Cache.fork(mut c: Cache, to: u64, from: u64) {
+    let plane = c.capacity * KV
+    for p in 0..PLANES {
+        std.slice.copy_within(mut c.data[0..c.data.len()], (to * PLANES + p) * plane, (from * PLANES + p) * plane, c.steps * KV)
+    }
+}
+
+/// Feed one token per beam and leave `VOCAB` scores per beam in `logits`.
+/// `slots[i]` is the cache slot of the beam that `ids[i]` extends.
+pub fn step(s: ensi.store.Store, mut w: Work, m: Memory, mut cache: Cache, target: ensi.store.Owner, ids: [u32], slots: [u64], mut logits: Vec<f32>) {
+    let n = ids.len
+    let cells = n * MODEL
+    let src = m.tokens * MODEL
+    let at = cache.steps
+    w.reserve(n, std.num.max(m.tokens, cache.capacity))
+    ensi.kernels.grow_f32(mut logits, n * VOCAB)
+    embed(s, mut w, target, ids)
+    for layer in 0..ensi.store.DEC_LAYERS {
+        let weights = if layer < ensi.store.DEC_SHARED { ensi.store.Owner.Shared } else { target }
+        let l = Layer { decoder: true, index: layer, weights, lang: target }
+
+        norm_rows(w.x[0..cells], s.mats[l.slot(target, .Norm1)].s.view_of(), n, mut w.h[0..cells])
+        ensi.kernels.quantise(mut w.quant, w.h[0..cells], n, MODEL)
+        ensi.kernels.apply(s.mats[l.slot(weights, .SelfQ)], w.quant, w.h[0..cells], n, mut w.a[0..cells])
+        ensi.kernels.apply(s.mats[l.slot(weights, .SelfK)], w.quant, w.h[0..cells], n, mut w.b[0..n * KV])
+        ensi.kernels.apply(s.mats[l.slot(weights, .SelfV)], w.quant, w.h[0..cells], n, mut w.c[0..n * KV])
+        let cos = w.cos[at * HALF..(at + 1) * HALF]
+        let sin = w.sin[at * HALF..(at + 1) * HALF]
+        for i in 0..n {
+            prepare(mut w.a[i * MODEL..(i + 1) * MODEL], s.mats[l.slot(weights, .SelfQNorm)].s.view_of(), cos, sin)
+            prepare(mut w.b[i * KV..(i + 1) * KV], s.mats[l.slot(weights, .SelfKNorm)].s.view_of(), cos, sin)
+            let plane = cache.capacity * KV
+            let keys = (slots[i] * PLANES + layer * 2) * plane
+            let values = keys + plane
+            let _ = std.slice.copy_from(mut cache.data[keys + at * KV..keys + (at + 1) * KV], w.b[i * KV..(i + 1) * KV])
+            let _ = std.slice.copy_from(mut cache.data[values + at * KV..values + (at + 1) * KV], w.c[i * KV..(i + 1) * KV])
+            attend(w.a[i * MODEL..(i + 1) * MODEL], cache.data[keys..keys + plane], cache.data[values..values + plane], at + 1, KV, mut w.scores[0..at + 5], mut w.h[i * MODEL..(i + 1) * MODEL])
+        }
+        ensi.kernels.matmul(s.mats[l.slot(weights, .SelfO)], mut w.quant, w.h[0..cells], n, mut w.a[0..cells])
+        ensi.kernels.axpy(mut w.x[0..cells], 1.0, w.a[0..cells])
+
+        norm_rows(w.x[0..cells], s.mats[l.slot(target, .Norm2)].s.view_of(), n, mut w.h[0..cells])
+        ensi.kernels.matmul(s.mats[l.slot(weights, .CrossQ)], mut w.quant, w.h[0..cells], n, mut w.a[0..cells])
+        let from = layer * 2 * src
+        for i in 0..n {
+            prepare(mut w.a[i * MODEL..(i + 1) * MODEL], s.mats[l.slot(weights, .CrossQNorm)].s.view_of(), w.cos[0..0], w.sin[0..0])
+            attend(w.a[i * MODEL..(i + 1) * MODEL], m.kv[from..from + src], m.kv[from + src..from + 2 * src], m.tokens, MODEL, mut w.scores[0..m.tokens + 4], mut w.h[i * MODEL..(i + 1) * MODEL])
+        }
+        ensi.kernels.matmul(s.mats[l.slot(weights, .CrossO)], mut w.quant, w.h[0..cells], n, mut w.a[0..cells])
+        ensi.kernels.axpy(mut w.x[0..cells], 1.0, w.a[0..cells])
+        feed_forward(s, mut w, l, .Norm3, n)
+    }
+    cache.steps += 1
+    norm_rows(w.x[0..cells], s.mats[ensi.store.extra(target, .DecNorm)].s.view_of(), n, mut w.h[0..cells])
+    ensi.kernels.matmul(s.mats[ensi.store.extra(target, .EmbedOut)], mut w.quant, w.h[0..cells], n, mut w.a[0..n * EMBED])
+    ensi.kernels.matmul(s.mats[ensi.store.extra(target, .Tokens)], mut w.quant, w.a[0..n * EMBED], n, mut logits[0..n * VOCAB])
+}

@@ -1,0 +1,557 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 KD Jayakody
+
+namespace ensi.store
+
+// The weights of every loaded pack, and the streaming reader that fills them.
+//
+// A pack is a sequence of little-endian records: a header, the vocabulary,
+// then the tensors. Records are converted as soon as they are complete, so
+// loading keeps up with the download and never holds a whole pack twice.
+
+pub const MODEL: u64 = 640
+pub const FFN: u64 = 1600
+pub const EMBED: u64 = 256
+pub const HEADS: u64 = 10
+pub const HEAD: u64 = 64
+pub const VOCAB: u64 = 24576
+pub const MAX_LEN: u64 = 512
+pub const ENC_LAYERS: u64 = 14
+pub const DEC_LAYERS: u64 = 8
+/// Encoder outputs the decoder can mix.
+pub const TAPS: u64 = 5
+/// The first encoder layer that both languages share.
+pub const ENC_SHARED_FROM: u64 = 4
+/// Decoder layers below this one are shared.
+pub const DEC_SHARED: u64 = 5
+
+/// Whose tensor it is.
+@derive(Copy, Eq)
+pub enum Owner {
+    English
+    Sinhala
+    Shared
+}
+
+pub fn Owner.index(o: Owner) -> u64 {
+    match o {
+        .English => 0
+        .Sinhala => 1
+        .Shared => 2
+    }
+}
+
+/// The part a tensor plays in its layer.
+@derive(Copy, Eq)
+pub enum Part {
+    Norm1
+    Norm2
+    Norm3
+    SelfQ
+    SelfK
+    SelfV
+    SelfO
+    SelfQNorm
+    SelfKNorm
+    CrossQ
+    CrossK
+    CrossV
+    CrossO
+    CrossQNorm
+    CrossKNorm
+    Gate
+    Up
+    Down
+    LoraNorm
+    LoraDown
+    LoraUp
+}
+
+const PARTS: u64 = 21
+
+pub fn Part.index(p: Part) -> u64 {
+    match p {
+        .Norm1 => 0
+        .Norm2 => 1
+        .Norm3 => 2
+        .SelfQ => 3
+        .SelfK => 4
+        .SelfV => 5
+        .SelfO => 6
+        .SelfQNorm => 7
+        .SelfKNorm => 8
+        .CrossQ => 9
+        .CrossK => 10
+        .CrossV => 11
+        .CrossO => 12
+        .CrossQNorm => 13
+        .CrossKNorm => 14
+        .Gate => 15
+        .Up => 16
+        .Down => 17
+        .LoraNorm => 18
+        .LoraDown => 19
+        .LoraUp => 20
+    }
+}
+
+/// Tensors that belong to a language rather than to a layer.
+@derive(Copy, Eq)
+pub enum Extra {
+    Tokens
+    EmbedIn
+    EmbedOut
+    EncNorm
+    DecNorm
+    Depth
+}
+
+/// Encoder layers come first, then decoder layers, then the extras.
+const ROWS: u64 = 23
+
+/// Every weight and vocabulary the engine has loaded.
+pub struct Store {
+    mats: Vec<ensi.kernels.Mat>
+    /// English, then Sinhala.
+    vocabs: Vec<ensi.vocab.Vocab>
+    /// Bit per loaded pack, see `Reader.pack`.
+    loaded: u32
+}
+
+pub fn Store.new() -> Store {
+    Store {
+        mats: std.Vec.from_fn(3 * ROWS * PARTS, { _ => ensi.kernels.Mat.empty() })
+        vocabs: [ensi.vocab.Vocab.new(), ensi.vocab.Vocab.new()]
+        loaded: 0
+    }
+}
+
+priv fn slot(owner: Owner, row: u64, part: u64) -> u64 {
+    (owner.index() * ROWS + row) * PARTS + part
+}
+
+/// Slot of a part of encoder layer `layer`.
+pub fn enc(owner: Owner, layer: u64, part: Part) -> u64 {
+    slot(owner, layer, part.index())
+}
+
+/// Slot of a part of decoder layer `layer`.
+pub fn dec(owner: Owner, layer: u64, part: Part) -> u64 {
+    slot(owner, ENC_LAYERS + layer, part.index())
+}
+
+pub fn extra(owner: Owner, x: Extra) -> u64 {
+    let i = match x {
+        .Tokens => 0u64
+        .EmbedIn => 1
+        .EmbedOut => 2
+        .EncNorm => 3
+        .DecNorm => 4
+        .Depth => 5
+    }
+    slot(owner, ENC_LAYERS + DEC_LAYERS, i)
+}
+
+/// Bits of `Store.loaded` a direction needs.
+pub fn needed(source: Owner, target: Owner) -> u32 {
+    1u32 | bit(4, source) | bit(4, target) | bit(2, source) | bit(3, target)
+}
+
+/// Kinds in the file: 1 shared core, 2 encoder, 3 decoder, 4 embeddings.
+priv fn bit(kind: u32, owner: Owner) -> u32 {
+    if kind == 1 {
+        1
+    } else {
+        1u32 << ((kind - 2) * 2 + owner.index().to_u32() + 1)
+    }
+}
+
+// ---- reading packs ----
+
+/// The pack is not one this engine can run.
+@derive(Copy, Show)
+pub struct BadPack {
+    /// Where the reader stopped, for error reports.
+    record: u64
+}
+
+@derive(Copy, Eq)
+priv enum Stage {
+    Header
+    Pieces
+    Tensors
+}
+
+/// Reads packs from chunks of any size.
+pub struct Reader {
+    /// Bytes of the record that is not complete yet.
+    pending: Vec<u8>
+    stage: Stage
+    kind: u32
+    owner: Owner
+    pieces: u64
+    tensors: u64
+    record: u64
+}
+
+pub fn Reader.new() -> Reader {
+    Reader { pending: [], stage: .Header, kind: 0, owner: .Shared, pieces: 0, tensors: 0, record: 0 }
+}
+
+@inline(always)
+priv fn u16_at(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8)
+}
+
+priv fn u32_at(b: [u8], at: u64) -> u32 {
+    u16_at(b, at) | (u16_at(b, at + 2) << 16)
+}
+
+/// Take the next `chunk`. Returns whether a pack was completed by it.
+/// A chunk must not run past the end of its pack.
+pub fn Reader.feed(mut r: Reader, mut store: Store, chunk: [u8]) -> bool fails { BadPack } {
+    r.pending.push_bytes(chunk)
+    let at = 0u64
+    let done = false
+    while !done {
+        let used = match r.stage {
+            .Header => r.header(mut store, at)?
+            .Pieces => r.piece(mut store, at)
+            .Tensors => r.tensor(mut store, at)?
+        }
+        if used == 0 {
+            break
+        }
+        at += used
+        r.record += 1
+        if r.stage == .Pieces && r.pieces == 0 {
+            if r.kind == 4 {
+                store.vocabs[r.owner.index()].finish()
+            }
+            r.stage = .Tensors
+        }
+        if r.stage == .Tensors && r.tensors == 0 {
+            store.loaded = store.loaded | bit(r.kind, r.owner)
+            done = true
+        }
+    }
+    if done {
+        r = Reader.new()
+    } else {
+        r.pending.consume(at)
+    }
+    done
+}
+
+/// Magic, kind, language and shape. Returns the bytes used, 0 for "need more".
+priv fn Reader.header(mut r: Reader, mut store: Store, at: u64) -> u64 fails { BadPack } {
+    let b = r.pending[at..r.pending.len()]
+    if b.len < 11 {
+        return 0
+    }
+    if !ensi.utf8.has(b, 0, b"TTPACK03") {
+        fail BadPack { record: 0 }
+    }
+    let kind = b[8].to_u32()
+    let flags = b[9]
+    let lang = b[10].to_u64()
+    let p = 11 + lang
+    if b.len < p + 48 {
+        return 0
+    }
+    let owner: Owner = if kind == 1 {
+        .Shared
+    } else if ensi.utf8.has(b, 11, b"en") {
+        .English
+    } else if ensi.utf8.has(b, 11, b"si") {
+        .Sinhala
+    } else {
+        fail BadPack { record: 0 }
+    }
+    // One shape is compiled in, which lets the kernels drop their tail loops.
+    let shape: [u32; 4] = [VOCAB.to_u32(), EMBED.to_u32(), MODEL.to_u32(), FFN.to_u32()]
+    for i in 0..4u64 {
+        if u32_at(b, p + i * 4) != shape[i] {
+            fail BadPack { record: 0 }
+        }
+    }
+    let depth: [u32; 10] = [14, 8, 10, 5, 10, 10, 5, 10, 512, 5]
+    for i in 0..10u64 {
+        if u16_at(b, p + 16 + i * 2) != depth[i] {
+            fail BadPack { record: 0 }
+        }
+    }
+    if kind < 1 || kind > 4 || flags & 3 != 3 {
+        fail BadPack { record: 0 }
+    }
+    let pieces = u32_at(b, p + 40).to_u64()
+    let tensors = u32_at(b, p + 44).to_u64()
+    r.kind = kind
+    r.owner = owner
+    r.pieces = pieces
+    r.tensors = tensors
+    r.stage = .Pieces
+    if kind == 4 {
+        store.vocabs[owner.index()] = ensi.vocab.Vocab.new()
+        store.vocabs[owner.index()].collapse = flags & 4 != 0
+    }
+    p + 48
+}
+
+priv fn Reader.piece(mut r: Reader, mut store: Store, at: u64) -> u64 {
+    let b = r.pending[at..r.pending.len()]
+    if b.len < 2 {
+        return 0
+    }
+    let len = u16_at(b, 0).to_u64()
+    if b.len < len + 6 {
+        return 0
+    }
+    if r.kind == 4 {
+        let score = std.f32.from_bits(u32_at(b, len + 2))
+        let known = if std.f32.is_finite(score) { score } else { -100.0 }
+        store.vocabs[r.owner.index()].add(b[2..len + 2], known)
+    }
+    r.pieces -= 1
+    len + 6
+}
+
+priv fn Reader.tensor(mut r: Reader, mut store: Store, at: u64) -> u64 fails { BadPack } {
+    let b = r.pending[at..r.pending.len()]
+    if b.len < 2 {
+        return 0
+    }
+    let name = u16_at(b, 0).to_u64()
+    let p = 2 + name
+    if b.len < p + 19 {
+        return 0
+    }
+    let bytes = u32_at(b, p + 11).to_u64()
+    if b.len < p + 19 + bytes {
+        return 0
+    }
+    if find(b[2..p], r.owner) is .Some(at_slot) {
+        let rows = u32_at(b, p + 3).to_u64()
+        let cols = u32_at(b, p + 7).to_u64()
+        let .Some(m) = convert(b[p], rows, cols, b[p + 19..p + 19 + bytes]) else {
+            fail BadPack { record: r.record }
+        }
+        store.mats[at_slot] = move m
+    }
+    r.tensors -= 1
+    p + 19 + bytes
+}
+
+/// Names of the layer parts, in `Part` order.
+priv fn part_named(name: [u8]) -> Option<u64> {
+    let names: [[u8]; 21] = [
+        b"norm1.weight", b"norm2.weight", b"norm3.weight",
+        b"self_attn.q_proj.weight", b"self_attn.k_proj.weight", b"self_attn.v_proj.weight", b"self_attn.o_proj.weight",
+        b"self_attn.q_norm.weight", b"self_attn.k_norm.weight",
+        b"cross_attn.q_proj.weight", b"cross_attn.k_proj.weight", b"cross_attn.v_proj.weight", b"cross_attn.o_proj.weight",
+        b"cross_attn.q_norm.weight", b"cross_attn.k_norm.weight",
+        b"ffn.w_gate.weight", b"ffn.w_up.weight", b"ffn.w_down.weight",
+        b"norm.weight", b"down.weight", b"up.weight",
+    ]
+    for i in 0..PARTS {
+        if std.slice.eq(names[i], name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// The slot of a tensor, or nothing for one this engine never uses.
+priv fn find(name: [u8], owner: Owner) -> Option<u64> {
+    let extras: [[u8]; 6] = [b"token_emb.weight", b"emb_in_proj.weight", b"emb_out_proj.weight", b"enc_final_norm.weight", b"dec_final_norm.weight", b"depth_logits"]
+    for i in 0..6u64 {
+        if std.slice.eq(extras[i], name) {
+            return .Some(slot(owner, ENC_LAYERS + DEC_LAYERS, i))
+        }
+    }
+    // `<group>.<layer>.<part>`; shared layers keep norms per language.
+    let groups: [[u8]; 6] = [b"enc_layers.", b"dec_layers.", b"enc_lang_norms.", b"dec_lang_norms.", b"enc_lang_loras.", b"dec_lang_loras."]
+    let first: [u64; 6] = [0, ENC_LAYERS, ENC_SHARED_FROM, ENC_LAYERS, ENC_SHARED_FROM, ENC_LAYERS]
+    for g in 0..6u64 {
+        let head = groups[g]
+        if !ensi.utf8.has(name, 0, head) {
+            continue
+        }
+        let at = head.len
+        let layer = 0u64
+        while at < name.len && name[at] != '.' {
+            layer = layer * 10 + (name[at] - '0').to_u64()
+            at += 1
+        }
+        let rest = name[at + 1..name.len]
+        let part = if g == 2 || g == 3 { Option.Some((rest[0] - '0').to_u64()) } else { part_named(rest) }
+        return if part is .Some(p) { .Some(slot(owner, first[g] + layer, p)) } else { .None }
+    }
+    .None
+}
+
+// ---- converting tensors ----
+
+/// Half to single precision. The packs hold no infinities or NaNs.
+priv fn half(lo: u8, hi: u8) -> f32 {
+    let h = lo.to_u32() | (hi.to_u32() << 8)
+    let magnitude = std.f32.from_bits((h & 0x7FFF) << 13) * 5192296858534827628530496329220096.0f32
+    if h & 0x8000 != 0 { -magnitude } else { magnitude }
+}
+
+priv fn convert(dtype: u8, rows: u64, cols: u64, data: [u8]) -> Option<ensi.kernels.Mat> {
+    let cells = rows * cols
+    if dtype == 1 {
+        return if data.len == cells * 2 { .Some(dense(rows, cols, data)) } else { .None }
+    }
+    let head = if dtype == 5 { 2u64 } else { 0 }
+    let scales = cells / ensi.kernels.GROUP * 2
+    let codes = match dtype {
+        3 => cells / 2
+        4 => cells / 8 * 3
+        5 => cells / 4
+        _ => return .None
+    }
+    if rows % ensi.kernels.LANES != 0 || cols % ensi.kernels.GROUP != 0 || data.len != head + scales + codes {
+        return .None
+    }
+    let packed = data[head + scales..data.len]
+    let m = ensi.kernels.Mat.empty()
+    m.rows = rows
+    m.cols = cols
+    let unit = 1.0f32
+    match dtype {
+        3 => {
+            m.kind = .Nibble
+            m.w = panels(packed, rows, cols / 2)
+        }
+        4 => {
+            m.kind = .Nibble
+            m.w = panels(from_planes(packed).view_of(), rows, cols / 2)
+            unit = 0.5
+        }
+        _ => {
+            m.kind = .Ternary
+            m.w = panels(packed, rows, cols / 4)
+            let levels = fit_levels(half(data[0], data[1]))
+            m.lut = code_tables(levels)
+            unit = 1.0 / levels.outer.to_f32()
+        }
+    }
+    m.s = panel_scales(data[head..head + scales], rows, cols / ensi.kernels.GROUP, unit)
+    .Some(m)
+}
+
+/// A projection in panel order, or a norm or table as it is.
+priv fn dense(rows: u64, cols: u64, data: [u8]) -> ensi.kernels.Mat {
+    let m = ensi.kernels.Mat.empty()
+    m.kind = .Dense
+    m.rows = rows
+    m.cols = cols
+    m.s = std.Vec.filled(rows * cols, 0.0f32)
+    let lanes = ensi.kernels.LANES
+    for r in 0..rows {
+        for c in 0..cols {
+            let from = (r * cols + c) * 2
+            let to = if rows % lanes == 0 { r / lanes * lanes * cols + c * lanes + r % lanes } else { r * cols + c }
+            m.s[to] = half(data[from], data[from + 1])
+        }
+    }
+    m
+}
+
+/// Regroup row-major bytes so that 16 rows sit side by side.
+priv fn panels(src: [u8], rows: u64, row_bytes: u64) -> Vec<u8> {
+    let out = std.Vec.zeroed_u8(rows * row_bytes)
+    for p in 0..rows / 16 {
+        let from = src[p * 16 * row_bytes..(p + 1) * 16 * row_bytes]
+        let to = p * 16 * row_bytes
+        for lane in 0..16u64 {
+            let row = from[lane * row_bytes..(lane + 1) * row_bytes]
+            let at = ensi.kernels.lane_of(lane)
+            for c in 0..row_bytes {
+                out[to + c * 16 + at] = row[c]
+            }
+        }
+    }
+    out
+}
+
+/// Scales come as all low bytes, then all high bytes.
+priv fn panel_scales(src: [u8], rows: u64, groups: u64, unit: f32) -> Vec<f32> {
+    let out: Vec<f32> = std.Vec.filled(rows * groups, 0.0f32)
+    let n = rows * groups
+    for r in 0..rows {
+        for g in 0..groups {
+            let i = r * groups + g
+            out[r / 16 * 16 * groups + g * 16 + r % 16] = half(src[i], src[n + i]) * unit
+        }
+    }
+    out
+}
+
+/// 3-bit weights (sign and two magnitude planes) to biased nibbles.
+/// Magnitudes 1, 3, 5, 7 become 7 +- magnitude, so both kinds share a kernel.
+priv fn from_planes(src: [u8]) -> Vec<u8> {
+    let plane = src.len / 3
+    let out = std.Vec.zeroed_u8(plane * 4)
+    for i in 0..plane {
+        let sign = src[i]
+        let low = src[plane + i]
+        let high = src[plane * 2 + i]
+        for pair in 0..4u64 {
+            let k = (pair * 2).to_u8()
+            let a = plane_nibble(sign >> k, low >> k, high >> k)
+            let b = plane_nibble(sign >> (k + 1), low >> (k + 1), high >> (k + 1))
+            out[i * 4 + pair] = a | (b << 4)
+        }
+    }
+    out
+}
+
+@inline(always)
+priv fn plane_nibble(sign: u8, low: u8, high: u8) -> u8 {
+    let size = ((high & 1) << 2) | ((low & 1) << 1) | 1
+    if sign & 1 != 0 { 7 + size } else { 7 - size }
+}
+
+/// Integer stand-ins for the four levels -1, -b, b, 1.
+@derive(Copy)
+priv struct Levels {
+    outer: u32
+    inner: u32
+}
+
+/// The pair of small integers whose ratio is closest to `b`.
+priv fn fit_levels(b: f32) -> Levels {
+    let best = Levels { outer: 16, inner: 5 }
+    let least = 1.0f32
+    for outer in 8..17u32 {
+        let inner = std.f32.round(b * outer.to_f32()).to_u32()
+        let off = std.f32.abs(inner.to_f32() / outer.to_f32() - b)
+        if off < least {
+            least = off
+            best = Levels { outer, inner }
+        }
+    }
+    best
+}
+
+/// Tables from a nibble (two codes) to the weight of its first and second code.
+priv fn code_tables(l: Levels) -> Vec<u8> {
+    let bytes: [u8; 4] = [(256 - l.outer).to_u8(), (256 - l.inner).to_u8(), l.inner.to_u8(), l.outer.to_u8()]
+    std.Vec.from_fn(32, { i => if i < 16 { bytes[i % 4] } else { bytes[(i - 16) / 4] } })
+}
+
+/// Write row `row` of a nibble matrix to `out`.
+pub fn read_row(m: ensi.kernels.Mat, row: u64, mut out: [f32]) {
+    let groups = m.cols / ensi.kernels.GROUP
+    let lane = row % 16
+    let byte = ensi.kernels.lane_of(lane)
+    let base = row / 16 * 16
+    for c in 0..m.cols {
+        let pair = m.w[base * (m.cols / 2) + c / 2 * 16 + byte]
+        let code = if c % 2 == 0 { pair & 15 } else { pair >> 4 }
+        out[c] = (code.to_f32() - 7.0) * m.s[base * groups + c / ensi.kernels.GROUP * 16 + lane]
+    }
+}
